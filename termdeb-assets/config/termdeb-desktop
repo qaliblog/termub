@@ -22,6 +22,33 @@ BOX64="${TERMDEB_PREFIX}/bin/box64"
 
 log() { echo "TermDeb desktop: $*"; }
 
+# The app starts this script as a Termux terminal session, whose output only ever
+# reaches the on-screen terminal buffer - nothing outside the app can read it, so a
+# session that dies leaves a black desktop and no evidence at all. host.log is that
+# evidence: what the session printed, and how it ended.
+HOST_LOG="${TERMDEB_DESKTOP_DIR}/host.log"
+mkdir -p "${TERMDEB_DESKTOP_DIR}" 2>/dev/null || true
+{
+  echo "==== termdeb-desktop $(date -u '+%Y-%m-%dT%H:%M:%SZ') pid=$$ ===="
+  echo "prefix=${TERMDEB_PREFIX} home=${TERMDEB_HOME} rootfs=${TERMDEB_UROOT}"
+  echo "prefix_env=${PREFIX:-unset} proot_tmp=${PROOT_TMP_DIR:-unset} ld=${LD_LIBRARY_PATH:-unset}"
+} >>"${HOST_LOG}" 2>&1
+
+# Copy everything from here on into host.log (the desktop session output is otherwise
+# invisible outside the app).
+exec > >(tee -a "${HOST_LOG}") 2>&1
+
+# Other TermDeb host scripts (termdeb-debian.sh, termdeb-provision) set these
+# before running proot, because the bundled proot was built with the stock
+# com.termux prefix compiled in. The app's session environment provides them, but
+# the script must not depend on that: without PROOT_TMP_DIR proot falls back to
+# /data/data/com.termux/files/usr/tmp -> "can't create glue rootfs" -> the guest is
+# never entered.
+export PROOT_TMP_DIR="${PROOT_TMP_DIR:-${TERMDEB_PREFIX}/tmp}"
+export PROOT_LOADER="${PROOT_LOADER:-${TERMDEB_PREFIX}/libexec/proot/loader}"
+export PROOT_LOADER_32="${PROOT_LOADER_32:-${TERMDEB_PREFIX}/libexec/proot/loader32}"
+mkdir -p "${PROOT_TMP_DIR}" 2>/dev/null || true
+
 # Already inside the guest? Then just run the session script directly.
 if [ -f /etc/os-release ] && [ "$(id -u 2>/dev/null)" = "0" ] && [ -x /usr/local/bin/termdeb-desktop-session ]; then
   exec /usr/local/bin/termdeb-desktop-session
@@ -47,7 +74,10 @@ mkdir -p "${TERMDEB_DESKTOP_DIR}" \
 
 log "Entering Debian trixie and starting the Lomiri desktop session..."
 
-exec "${PROOT}" \
+# proot is run in the foreground rather than execed, so that its exit status can be
+# recorded: "the desktop is black" has to be distinguishable from "proot refused to
+# start" and "the guest session exited".
+"${PROOT}" \
   --link2symlink --kill-on-exit --root-id --cwd=/root \
   -b /dev -b /proc -b /sys \
   -b "${TERMDEB_HOME}:/root" \
@@ -66,3 +96,6 @@ exec "${PROOT}" \
   TERMDEB_DESKTOP_FB=/run/termdeb/fb.buf \
   TERMDEB_DESKTOP_INPUT_SOCKET=termdeb-desktop-input \
   /usr/local/bin/termdeb-desktop-session
+PROOT_STATUS=$?
+log "The guest desktop session ended (proot exit status ${PROOT_STATUS})."
+exit "${PROOT_STATUS}"

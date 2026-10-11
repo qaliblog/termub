@@ -260,8 +260,19 @@ public final class TerminalSession extends TerminalOutput {
         mClient.onTitleChanged(this);
     }
 
+    /**
+     * Whether the session's shell process is alive.
+     *
+     * <p>{@code mShellPid} is 0 for a session whose process was never started: the JNI
+     * {@code createSubprocess()} leaves the pid at its initial 0 when it cannot create the
+     * pseudo-terminal or fork, and it is also 0 until {@link #updateSize} initialises the emulator
+     * (a session created by {@code TermuxService} starts its process when a terminal view first
+     * sizes it). Testing only for -1 reported both of those as running, so a caller waiting for the
+     * session to come up - or checking whether it is still there - saw a live session that had no
+     * process at all and never would have one.
+     */
     public synchronized boolean isRunning() {
-        return mShellPid != -1;
+        return mShellPid > 0;
     }
 
     /** Only valid if not {@link #isRunning()}. */

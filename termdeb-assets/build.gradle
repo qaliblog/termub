@@ -161,6 +161,20 @@ def downloadAsset(String name, String url, String expectedSha256, File destFile,
         connection.setConnectTimeout(30000)
         connection.setReadTimeout(120000)
 
+        // The declared body length. A truncated transfer (proxy/connection reset,
+        // which Groovy's `out << inputStream` does not detect - it simply reaches
+        // EOF) otherwise produces a silently short file. That shipped a truncated
+        // Debian rootfs: the base provisioning then failed to extract it and
+        // prepareTermDebAssets fell back to the *un-provisioned* rootfs, so the APK
+        // had no systemd/dbus/ca-certificates/locales. -1 means the length is not
+        // known (chunked), in which case only the SHA-256 check below can validate.
+        long declaredLength = -1L
+        try {
+            declaredLength = connection.getContentLengthLong()
+        } catch (Exception ignored) {
+            declaredLength = -1L
+        }
+
         def out = new BufferedOutputStream(new FileOutputStream(partFile))
         if (expectedSha256 != null && !expectedSha256.isEmpty() && !expectedSha256.startsWith("PLACEHOLDER")) {
             def digest = MessageDigest.getInstance("SHA-256")
@@ -178,6 +192,13 @@ def downloadAsset(String name, String url, String expectedSha256, File destFile,
         } else {
             out << connection.inputStream
             out.close()
+        }
+
+        if (declaredLength > 0 && partFile.length() != declaredLength) {
+            def actualLength = partFile.length()
+            partFile.delete()
+            throw new GradleException("  [${name}] Incomplete download: expected ${declaredLength} bytes, got ${actualLength}. " +
+                "Re-run the build to retry; do not use a partial asset.")
         }
 
         // Rename .part to final file (atomic)

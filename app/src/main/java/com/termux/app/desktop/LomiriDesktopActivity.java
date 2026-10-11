@@ -3,8 +3,11 @@ package com.termux.app.desktop;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.res.Configuration;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
@@ -13,6 +16,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import com.termux.shared.termux.shell.command.runner.terminal.TermuxSession;
 
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
@@ -22,6 +26,7 @@ import com.termux.app.TermuxActivity;
 import com.termux.app.TermuxInstaller;
 import com.termux.app.TermuxService;
 import com.termux.shared.logger.Logger;
+import com.termux.shared.shell.ShellUtils;
 import com.termux.shared.termux.TermuxConstants;
 import com.termux.shared.termux.extrakeys.ExtraKeysConstants;
 import com.termux.shared.termux.extrakeys.ExtraKeysInfo;
@@ -34,6 +39,7 @@ import org.json.JSONException;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Full Lomiri desktop environment rendered through Mir.
@@ -68,10 +74,71 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     private boolean mIsInvalidState;
 
     private LomiriDesktopDisplay mDisplay;
+    private LomiriDesktopView mDesktopSurface;
     private ExtraKeysView mExtraKeysView;
     private TermuxAppSharedProperties mProperties;
     private TermuxAppSharedPreferences mPreferences;
     private float mDefaultExtraKeysRowHeightPx;
+    /**
+     * The geometry the running (or most recently started) guest session renders at, or 0 before the
+     * first session is started. A guest session renders at exactly one size - the Mir output size
+     * is fixed when the compositor starts - so this is what a rotation has to be compared against,
+     * not "whatever size the view has right now".
+     */
+    private int mSessionGeometryWidth;
+    private int mSessionGeometryHeight;
+    /** Coalesces the burst of layout/config callbacks a rotation produces into a single check. */
+    private final Handler mSurfaceHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mSurfaceCheck = this::syncSessionToSurface;
+    private static final long SURFACE_CHECK_DELAY_MS = 300L;
+    /** How often to make sure a desktop session actually exists while one should be running. */
+    private static final long SESSION_WATCHDOG_INTERVAL_MS = 5000L;
+    private final Runnable mSessionWatchdog = this::checkSessionWatchdog;
+    private boolean mSessionWatchdogPosted;
+
+    /**
+     * How long a running session may produce nothing at all (no bridge attached to the
+     * framebuffer, no frame) before it is treated as failed and replaced.
+     *
+     * <p>Comfortably longer than a healthy come-up (measured at 35-45s on the device: proot, Mir
+     * on llvmpipe, Lomiri, the bridge), so a slow start is never mistaken for a broken one.
+     */
+    private static final long SESSION_PRODUCTIVE_GRACE_MS = 90_000L;
+    /** How many times a silent-but-alive session is replaced before it is left alone. */
+    private static final int MAX_UNPRODUCTIVE_RESTARTS = 3;
+
+    /** Geometry of the PTY the desktop session is started with (its output is not shown). */
+    private static final int SESSION_PTY_COLUMNS = 100;
+    private static final int SESSION_PTY_ROWS = 30;
+    private static final int SESSION_PTY_CELL_WIDTH_PX = 8;
+    private static final int SESSION_PTY_CELL_HEIGHT_PX = 16;
+
+    /** When the current guest session was started, or 0 while none has been started. */
+    private long mSessionStartedAtMs;
+    /** Consecutive sessions that produced nothing and were replaced (see the watchdog). */
+    private int mUnproductiveRestarts;
+    /**
+     * True while a session is being stopped and replaced. A restart is asynchronous (stopping the
+     * guest means signalling processes, which must not happen on the main thread), and both the
+     * layout listener and the watchdog ask for it, so the state has to be explicit.
+     */
+    private boolean mRestartInProgress;
+    /** Set while the desktop overlay install has been requested and has not finished yet. */
+    private boolean mOverlayInstallRequested;
+    /**
+     * True once the Termux bootstrap has finished installing (so {@code $PREFIX/bin/bash} and the
+     * core packages exist). Nothing may start a desktop session before that: the session's host
+     * entry point is launched through {@code bash}, and - worse - the overlay install that a
+     * premature start triggers writes into {@code $PREFIX/bin}, recreating the prefix directory
+     * while the bootstrap is still extracting into its staging directory. The bootstrap's final
+     * staging-to-prefix rename then fails ("Moving termux prefix staging to prefix directory
+     * failed") and the user is shown a bootstrap error, with bash left stranded in staging.
+     */
+    private boolean mRuntimeReady;
+    /** True while a rebind of the Termux service is posted and has not run yet (see rebind doc). */
+    private boolean mServiceRebindPosted;
+    /** Delay before re-binding the service after it stops itself, so a rebind cannot spin. */
+    private static final long SERVICE_REBIND_DELAY_MS = 500L;
 
     @Override
     public void onCreate(@Nullable Bundle savedInstanceState) {
@@ -119,8 +186,20 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             return;
         }
 
-        LomiriDesktopView surfaceView = findViewById(R.id.lomiri_desktop_surface);
-        surfaceView.setDisplay(mDisplay);
+        mDesktopSurface = findViewById(R.id.lomiri_desktop_surface);
+        mDesktopSurface.setDisplay(mDisplay);
+        // The guest renders at exactly the size of this view, and a rotation changes it. The
+        // configuration callback is delivered *before* the new layout, so reading the view size
+        // there used to read the old one (or nothing at all, when the view had not been laid out
+        // yet) and the desktop was never restarted: the running guest kept publishing a
+        // portrait-shaped frame that was then letterboxed into a landscape window, i.e. a desktop
+        // occupying a strip in the middle of the screen. Watching the view's own layout makes the
+        // size itself the trigger, whatever caused it.
+        mDesktopSurface.addOnLayoutChangeListener((v, left, top, right, bottom,
+                                                   oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop)
+                scheduleSurfaceCheck();
+        });
 
         setUpMiniKeyboard();
 
@@ -203,9 +282,144 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     @Override
     public void onServiceConnected(ComponentName componentName, IBinder service) {
         mTermuxService = ((TermuxService.LocalBinder) service).service;
-        if (mSessionRequested) return;
+        if (mSessionRequested) {
+            // This is a rebind after the service stopped itself (it does that whenever its session
+            // list empties, e.g. while the desktop session is being replaced). Bring the desktop
+            // straight back instead of returning: the runtime may not have finished installing the
+            // first time, in which case that is re-driven, and otherwise a session check is kicked
+            // so a session is started immediately rather than on the next 5s watchdog tick.
+            if (!mRuntimeReady) {
+                ensureRuntimeAndStartDesktop();
+            } else {
+                syncSessionToSurface();
+            }
+            scheduleSessionWatchdog();
+            return;
+        }
         mSessionRequested = true;
         ensureRuntimeAndStartDesktop();
+        scheduleSessionWatchdog();
+    }
+
+    /** Re-check the desktop geometry soon, coalescing the callbacks a rotation produces. */
+    private void scheduleSurfaceCheck() {
+        mSurfaceHandler.removeCallbacks(mSurfaceCheck);
+        mSurfaceHandler.postDelayed(mSurfaceCheck, SURFACE_CHECK_DELAY_MS);
+    }
+
+    private void scheduleSessionWatchdog() {
+        if (mSessionWatchdogPosted) return;
+        mSessionWatchdogPosted = true;
+        mSurfaceHandler.postDelayed(mSessionWatchdog, SESSION_WATCHDOG_INTERVAL_MS);
+    }
+
+    /**
+     * The desktop session, but only while its shell is actually running.
+     *
+     * <p>A registered session whose process has already exited is not a desktop: it occupies the
+     * shell name (so {@code createTermuxSession()} would refuse to start another) while producing
+     * nothing at all. Anything that asks "is the desktop running?" has to ask this instead.
+     */
+    @Nullable
+    private TermuxSession runningDesktopSession() {
+        if (mTermuxService == null) return null;
+        TermuxSession session = mTermuxService.getTermuxSessionForShellName(DESKTOP_SESSION_NAME);
+        if (session == null || session.getTerminalSession() == null) return null;
+        return session.getTerminalSession().isRunning() ? session : null;
+    }
+
+    /** The exit status of a session's shell, or -1 when it is not known (it may still be running). */
+    private static int exitStatusOf(TermuxSession session) {
+        try {
+            return session.getTerminalSession().getExitStatus();
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /**
+     * Make sure a desktop session is actually running while one should be.
+     *
+     * <p>The session is normally started from the service connection and from the geometry check.
+     * Both can be missed - the runtime install can finish after the service was connected, a start
+     * can lose a race with a session that is still being torn down, the shell can exit immediately
+     * - and the desktop then simply never appears: the view keeps counting the seconds since it
+     * started, with nothing ever coming, until the user opens the terminal and something else kicks
+     * the service. This watchdog is what makes the desktop come up on its own, and it is also what
+     * makes a dead session recoverable rather than a permanent block.
+     */    private void checkSessionWatchdog() {
+        mSessionWatchdogPosted = false;
+        if (isFinishing() || mDisplay == null || mTermuxService == null) {
+            // A disconnected service (TermuxService stops itself whenever its session list empties,
+            // which happens transiently whenever the desktop session is replaced) used to end this
+            // watchdog chain for good: this early-return did not re-post, so once the service went
+            // away nothing ever asked for a session again and the desktop stayed blank until the
+            // user tapped the terminal. Keep the chain alive while not finishing; it will start a
+            // session as soon as {@link #onServiceConnected} rebinds the service.
+            if (!isFinishing() && mDisplay != null) scheduleSessionWatchdog();
+            return;
+        }
+
+        if (!mRuntimeReady) {
+            // The bootstrap is still installing; there is nothing to watchdog yet.
+            scheduleSessionWatchdog();
+            return;
+        }
+
+        if (mRestartInProgress) {
+            Log.i(LOG_TAG, "Waiting for the desktop restart in progress");
+            scheduleSessionWatchdog();
+            return;
+        }
+
+        TermuxSession registered = mTermuxService.getTermuxSessionForShellName(DESKTOP_SESSION_NAME);
+        if (runningDesktopSession() == null) {
+            if (registered != null && registered.getTerminalSession() != null) {
+                Log.w(LOG_TAG, "The desktop session is registered but its shell is not running"
+                    + " (pid " + registered.getTerminalSession().getPid() + ", exit status "
+                    + exitStatusOf(registered) + "); replacing it");
+                // The session's own output is the only place its failure is explained (a missing
+                // interpreter, a missing binary, a script that exited early).
+                String transcript = ShellUtils.getTerminalSessionTranscriptText(
+                    registered.getTerminalSession(), true, true);
+                if (transcript != null && !transcript.isEmpty())
+                    Log.w(LOG_TAG, "Last output of the stopped desktop session:\n" + transcript);
+            } else {
+                Log.w(LOG_TAG, "No desktop session is running; starting one");
+            }
+            mSessionGeometryWidth = 0;
+            mSessionGeometryHeight = 0;
+            int[] geo = getDesktopGeometry();
+            if (geo == null) {
+                scheduleSurfaceCheck();
+            } else {
+                restartSession(roundUpTo(geo[0], 16), roundUpTo(geo[1], 16));
+            }
+            scheduleSessionWatchdog();
+            return;
+        }
+
+        // A session whose shell is alive can still be going nowhere: a guest that never even
+        // attaches its bridge to the framebuffer is not "a desktop that is coming up", it is a
+        // failure that would otherwise sit there counting. It is replaced, but only a few times -
+        // past that the guest is simply not coming up and restarting it again only costs the
+        // device.
+        if (!mDisplay.isProducerReady()
+                && System.currentTimeMillis() - mSessionStartedAtMs > SESSION_PRODUCTIVE_GRACE_MS) {
+            if (mUnproductiveRestarts < MAX_UNPRODUCTIVE_RESTARTS) {
+                mUnproductiveRestarts++;
+                Log.w(LOG_TAG, "The desktop session has produced nothing for "
+                    + (SESSION_PRODUCTIVE_GRACE_MS / 1000) + "s (no bridge attached to the "
+                    + "framebuffer); restarting it (attempt " + mUnproductiveRestarts + " of "
+                    + MAX_UNPRODUCTIVE_RESTARTS + ")");
+                int[] geo = getDesktopGeometry();
+                if (geo != null) restartSession(roundUpTo(geo[0], 16), roundUpTo(geo[1], 16));
+            } else {
+                Log.w(LOG_TAG, "The desktop session is still producing nothing after "
+                    + MAX_UNPRODUCTIVE_RESTARTS + " restarts; leaving it alone");
+            }
+        }
+        scheduleSessionWatchdog();
     }
 
     /**
@@ -219,7 +433,19 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             File debianRoot = new File(getFilesDir(), "debian-root");
             boolean runtimeInstalled = new File(debianRoot, "etc/os-release").isFile();
 
-            Runnable installDesktop = () -> TermuxInstaller.installDesktopRuntime(this, this::startDesktopSession);
+            // The desktop may only start once BOTH the Termux bootstrap and the Debian runtime
+            // (rootfs) are in place. The first session's host script enters Debian through proot, so
+            // a session started while the 1.7 GB rootfs is still extracting immediately exits with
+            // "Debian rootfs not found". That exit empties the service's session list, which makes
+            // TermuxService stop itself (see TermuxService.updateNotification -> requestStopService)
+            // and take down the very connection this desktop needs to recover - it then never comes
+            // up without the user tapping the terminal to rebind the service. This completion
+            // callback runs only after whatever install the branches below kicked off has finished,
+            // so it is the correct place to mark the runtime ready and allow the first start.
+            Runnable installDesktop = () -> {
+                mRuntimeReady = true;
+                syncSessionToSurface();
+            };
 
             if (!runtimeInstalled && TermuxInstaller.hasTermDebAssets(this)) {
                 TermuxInstaller.installTermDebRuntime(this, installDesktop);
@@ -230,6 +456,16 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
                 // the guest session aborts with "no Mir server binary found", because the
                 // extraction step only runs when debian-root is absent.
                 TermuxInstaller.reinstallTermDebRuntime(this, installDesktop);
+            } else if (!TermuxInstaller.isDesktopHostOverlayCurrent(this) && TermuxInstaller.hasDesktopAssets(this)) {
+                // The guest rootfs already carries the Lomiri/Mir payload (it was provisioned by a
+                // previous desktop build), but the host-side overlay that enters Debian and starts
+                // the session ({@code $PREFIX/bin/termdeb-desktop}) is either missing or left over
+                // from an earlier APK after an upgrade that did not wipe {@code files/}. Install
+                // it from this APK's assets before starting the session: without it the session
+                // cannot start at all (the file the app executes does not exist, which is the
+                // "exec failed: No such file or directory" this used to fail with), and a stale
+                // one means the current build's fixes never reach the device.
+                TermuxInstaller.installDesktopRuntime(this, installDesktop);
             } else {
                 installDesktop.run();
             }
@@ -238,26 +474,266 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
     @Override
     public void onServiceDisconnected(ComponentName name) {
+        Logger.logWarn(LOG_TAG, "TermuxService disconnected; rebinding so the desktop can recover");
         mTermuxService = null;
+        scheduleServiceRebind();
     }
 
-    /** Launch {@code $PREFIX/bin/termdeb-desktop} as a background Termux session. */
-    private void startDesktopSession() {
-        if (mTermuxService == null) return;
+    /**
+     * Re-start and re-bind the Termux service after it stopped itself.
+     *
+     * <p>{@link TermuxService#updateNotification()} calls {@code stopSelf()} whenever the session
+     * list is empty (and no wake lock is held), which happens every time the desktop session is
+     * replaced or exits. The desktop activity is only a bound client of that service, so it has to
+     * re-establish the connection itself; without this the connection stays dead, the watchdog
+     * finds no service, and the desktop never comes back until the user taps the terminal.
+     *
+     * <p>The rebind is delayed slightly and guarded so it cannot spin: one attempt is posted at a
+     * time, and a failed {@code bindService} retries on the next delay rather than immediately.
+     */
+    private void scheduleServiceRebind() {
+        if (mServiceRebindPosted || isFinishing()) return;
+        mServiceRebindPosted = true;
+        mSurfaceHandler.postDelayed(() -> {
+            mServiceRebindPosted = false;
+            if (isFinishing() || mTermuxService != null) return;
+            Logger.logInfo(LOG_TAG, "Rebinding to TermuxService");
+            Intent intent = new Intent(this, TermuxService.class);
+            // The service may already be gone (stopSelf), so it is started again first: a plain
+            // bindService(flags=0) will not create a service that is no longer running.
+            try {
+                startService(intent);
+            } catch (Exception e) {
+                Log.w(LOG_TAG, "Could not restart TermuxService before rebinding", e);
+            }
+            if (!bindService(intent, this, 0)) {
+                Log.e(LOG_TAG, "Rebind to TermuxService failed; retrying");
+                scheduleServiceRebind();
+            }
+        }, SERVICE_REBIND_DELAY_MS);
+    }
 
-        String executable = TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/bin/termdeb-desktop";
-        if (mTermuxService.getTermuxSessionForShellName(DESKTOP_SESSION_NAME) != null) {
-            Log.i(LOG_TAG, "Desktop session already running");
+    /**
+     * Make the guest session match the current desktop surface size.
+     *
+     * <p>The guest renders at exactly the size the surface had when it started (the Mir output size
+     * is fixed when the compositor starts), so a size change that turns the surface from portrait
+     * into landscape - or back - cannot be absorbed by scaling: the desktop is restarted at the new
+     * size. A change *within* one orientation (the mini-keyboard's height, an inset) only changes
+     * how the frame is letterboxed, because a restart costs the whole guest come-up.
+     */
+    private void syncSessionToSurface() {
+        if (isFinishing() || mTermuxService == null || mDisplay == null) return;
+        if (!mRuntimeReady) {
+            // The Termux bootstrap is still installing. Starting a session now would fail (no
+            // interpreter yet) and its overlay install would recreate $PREFIX while the bootstrap
+            // extracts into staging, breaking the bootstrap's final rename. The runtime-ready
+            // callback drives the first start instead.
             return;
         }
 
-        Log.i(LOG_TAG, "Starting desktop session: " + executable);
-        // A new guest session re-publishes its geometry and flags from scratch, so the
-        // shared framebuffer starts clean. (open() deliberately keeps a producer header
-        // that is still live, so an Activity re-creation does not black out the screen.)
-        if (mDisplay != null) mDisplay.resetProducer();
-        mTermuxService.createTermuxSession(executable, new String[0], null,
+        int[] geo = getDesktopGeometry();
+        if (geo == null) {
+            // Not laid out yet: the layout listener runs the check again when it is.
+            scheduleSurfaceCheck();
+            return;
+        }
+        int gw = roundUpTo(geo[0], 16);
+        int gh = roundUpTo(geo[1], 16);
+
+        TermuxSession session = runningDesktopSession();
+        boolean started = mSessionGeometryWidth > 0;
+        boolean sameOrientation = started
+            && (mSessionGeometryWidth <= mSessionGeometryHeight) == (gw <= gh);
+
+        if (sameOrientation) {
+            if (gw == mSessionGeometryWidth && gh == mSessionGeometryHeight) {
+                if (session == null) {
+                    if (mRestartInProgress) return;
+                    Log.w(LOG_TAG, "Desktop session is gone; starting a new one at " + gw + "x" + gh);
+                    restartSession(gw, gh);
+                }
+                return;
+            }
+            if (session != null) {
+                Log.i(LOG_TAG, "Desktop surface is now " + gw + "x" + gh + " while the guest renders at "
+                    + mSessionGeometryWidth + "x" + mSessionGeometryHeight
+                    + "; the frame is scaled into it (no restart for a same-orientation change)");
+                return;
+            }
+        }
+
+        if (!mDisplay.fitsGeometry(gw, gh)) {
+            int fw = mDisplay.getGeometryWidth();
+            int fh = mDisplay.getGeometryHeight();
+            Log.w(LOG_TAG, "Desktop surface " + gw + "x" + gh + " does not fit the framebuffer ("
+                + fw + "x" + fh + " is kept); the frame is scaled into it instead");
+            if (session == null && fw > 0 && fh > 0) startSession(fw, fh, true);
+            return;
+        }
+
+        if (started) {
+            Log.i(LOG_TAG, "Desktop orientation changed (" + mSessionGeometryWidth + "x"
+                + mSessionGeometryHeight + " -> " + gw + "x" + gh + "); restarting the desktop");
+            // The old session may still be publishing frames, so it is stopped before the new one
+            // is given the framebuffer; the guest's own output size cannot be changed in place.
+            // The frame that is already on screen is kept (and scaled to the new surface) for the
+            // whole come-up, so a rotation never shows a black screen or a strip of desktop.
+            restartSession(gw, gh);
+        } else {
+            Log.i(LOG_TAG, "Starting the desktop at " + gw + "x" + gh);
+            startSession(gw, gh, true);
+        }
+    }
+
+    /**
+     * Stop the running guest session and start a new one at this geometry, off the main thread.
+     *
+     * <p>Stopping the guest means running {@code pkill} for each of its process names and waiting
+     * for the kernel to reap them; on the main thread that is a stall the system can turn into an
+     * "application not responding" dialog, so it happens on its own thread and the new session is
+     * started back on the main thread (the session registry is not thread safe).
+     */
+    private void restartSession(int gw, int gh) {
+        if (mRestartInProgress) {
+            Log.i(LOG_TAG, "A desktop restart is already in progress; not starting another");
+            return;
+        }
+        mRestartInProgress = true;
+        stopDesktopSession();
+        Thread thread = new Thread(() -> {
+            killGuestProcesses();
+            mSurfaceHandler.post(() -> {
+                mRestartInProgress = false;
+                if (isFinishing()) return;
+                // The guest of the session that is being replaced has already been killed above.
+                startSession(gw, gh, false);
+            });
+        }, "termdeb-desktop-restart");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    /**
+     * Start the guest desktop session at this geometry.
+     *
+     * <p>The new session always gets a brand new framebuffer file
+     * ({@link LomiriDesktopDisplay#beginNewSession}): a session that is being replaced may still
+     * have a bridge running for a moment, and one that keeps publishing frames laid out with the
+     * old geometry's row length would put them into the bytes the new geometry describes - a
+     * desktop occupying part of the screen.
+     *
+     * @param cleanUpLeftoverGuest whether to kill guest processes from a previous run of the app
+     *                             before starting. A desktop session that is registered with the
+     *                             service owns its own guest, and killing it would stop a desktop the
+     *                             user is looking at; a guest with no session behind it is a
+     *                             leftover (the host script dies with the app, its proot and
+     *                             compositor do not), and starting a second one on top of it means
+     *                             two compositors, two bridges and two copies of the frame budget.
+     */
+    private void startSession(int gw, int gh, boolean cleanUpLeftoverGuest) {
+        if (mTermuxService == null || mDisplay == null) return;
+        if (!mRuntimeReady) {
+            // Never start a session (or install the overlay) before the bootstrap has finished:
+            // it would recreate $PREFIX while the bootstrap is still extracting into staging.
+            Log.i(LOG_TAG, "Not starting the desktop session yet: the Termux bootstrap is still installing");
+            return;
+        }
+
+        if (cleanUpLeftoverGuest
+                && mTermuxService.getTermuxSessionForShellName(DESKTOP_SESSION_NAME) == null) {
+            Log.i(LOG_TAG, "No desktop session is registered; clearing out any guest processes "
+                + "left behind by a previous run before starting one");
+            killGuestProcesses();
+        }
+
+        File script = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "termdeb-desktop");
+        File interpreter = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "bash");
+        if (!script.isFile() || !interpreter.isFile()) {
+            Log.e(LOG_TAG, "Cannot start the desktop: " + script + " (" + script.isFile()
+                + ") or " + interpreter + " (" + interpreter.isFile() + ") is missing");
+            requestDesktopOverlayInstall();
+            return;
+        }
+
+        if (!mDisplay.beginNewSession(gw, gh)) {
+            Log.w(LOG_TAG, "Could not start a session at " + gw + "x" + gh
+                + "; the previous desktop stays up");
+            return;
+        }
+
+        // createTermuxSession() refuses to start when a session already holds this shell name (even
+        // one whose shell has already exited), and a session that is still being torn down would
+        // then leave the desktop with nothing at all.
+        TermuxSession stale = mTermuxService.getTermuxSessionForShellName(DESKTOP_SESSION_NAME);
+        if (stale != null) {
+            Log.w(LOG_TAG, "A desktop session is still registered; stopping it before starting another");
+            mTermuxService.removeTermuxSession(stale.getTerminalSession());
+        }
+
+        // The host entry point is a shell script, and it is started through this app's own bash
+        // rather than executed directly. The script's shebang is #!/bin/bash, which does not exist
+        // on Android: the kernel cannot resolve it, and executing the script itself fails with
+        // "exec failed: No such file or directory" (reproduced on the device). Passing the
+        // interpreter explicitly cannot fail that way, whatever the shebang is.
+        TermuxSession created = mTermuxService.createTermuxSession(interpreter.getAbsolutePath(),
+            new String[]{script.getAbsolutePath()}, null,
             TermuxConstants.TERMUX_HOME_DIR_PATH, false, DESKTOP_SESSION_NAME);
+        if (created == null) {
+            Log.e(LOG_TAG, "The desktop session for " + gw + "x" + gh + " was not created");
+            return;
+        }
+
+        int pid = startSessionProcess(created);
+        if (pid <= 0) {
+            Log.e(LOG_TAG, "The desktop session has no process (pid " + pid
+                + "); its shell never started - removing the session so it can be retried");
+            mTermuxService.removeTermuxSession(created.getTerminalSession());
+            mSessionGeometryWidth = 0;
+            mSessionGeometryHeight = 0;
+            return;
+        }
+
+        mSessionGeometryWidth = gw;
+        mSessionGeometryHeight = gh;
+        mSessionStartedAtMs = System.currentTimeMillis();
+        Log.i(LOG_TAG, "Desktop session started for " + gw + "x" + gh + " (pid " + pid + ")");
+    }
+
+    /**
+     * Start the session's shell process and return its pid.
+     *
+     * <p>A Termux terminal session does not fork its process when the session object is created:
+     * it forks when a {@code TerminalView} first sizes the pseudo-terminal, and its
+     * {@code TerminalSession} reports such a session as running all the same. The desktop has no
+     * terminal view anywhere, so without this the guest only ever started as a side effect of the
+     * user opening the terminal - which is exactly the "the desktop counts the seconds until I tap
+     * the terminal button" symptom, and why the watchdog used to see a session that was "running"
+     * while nothing existed to run.
+     */
+    private int startSessionProcess(TermuxSession session) {
+        try {
+            session.getTerminalSession().updateSize(SESSION_PTY_COLUMNS, SESSION_PTY_ROWS,
+                SESSION_PTY_CELL_WIDTH_PX, SESSION_PTY_CELL_HEIGHT_PX);
+        } catch (Exception e) {
+            Log.e(LOG_TAG, "Could not start the desktop session's process", e);
+            return -1;
+        }
+        return session.getTerminalSession().getPid();
+    }
+
+    /**
+     * Ask for the desktop overlay to be (re)installed from the APK assets when the host entry
+     * point it lives in is missing. Only one request is outstanding at a time, and the install
+     * completes by running the normal session check. */
+    private void requestDesktopOverlayInstall() {
+        if (mOverlayInstallRequested || !TermuxInstaller.hasDesktopAssets(this)) return;
+        mOverlayInstallRequested = true;
+        Log.w(LOG_TAG, "Installing the desktop overlay before starting a session");
+        TermuxInstaller.installDesktopRuntime(this, () -> {
+            mOverlayInstallRequested = false;
+            syncSessionToSurface();
+        });
     }
 
     @Override
@@ -270,6 +746,8 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
     @Override
     protected void onDestroy() {
+        // No pending geometry check or watchdog may run against a display that is being closed.
+        mSurfaceHandler.removeCallbacksAndMessages(null);
         super.onDestroy();
         if (mDisplay != null) {
             mDisplay.close();
@@ -287,5 +765,92 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         intent.putExtra(TermuxActivity.EXTRA_FORCE_TERMINAL, true);
         intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         startActivity(intent);
+    }
+
+    /** Return the current desktop surface size (the middle area between the top bar and
+        the keyboard), or {@code null} when the surface has not been laid out yet. */
+    @Nullable
+    private int[] getDesktopGeometry() {
+        if (mDesktopSurface == null) return null;
+        int w = mDesktopSurface.getWidth();
+        int h = mDesktopSurface.getHeight();
+        if (w <= 0 || h <= 0) return null;
+        return new int[]{w, h};
+    }
+
+    /**
+     * Stop the desktop's Termux session (the host shell that owns the guest).
+     *
+     * <p>The session is removed from the service, which kills its shell: the guest itself is
+     * stopped separately by {@link #killGuestProcesses()}.
+     */
+    private void stopDesktopSession() {
+        if (mTermuxService == null) return;
+        TermuxSession oldSession = mTermuxService.getTermuxSessionForShellName(DESKTOP_SESSION_NAME);
+        if (oldSession != null) {
+            mTermuxService.removeTermuxSession(oldSession.getTerminalSession());
+        }
+    }
+
+    /**
+     * Kill the guest processes of the desktop session: the proot that holds the guest, the
+     * compositor, the shell, the shell's helpers and the display bridge.
+     *
+     * <p>Each pattern is passed to {@code pkill} as an argument instead of being run through a
+     * shell. With {@code sh -c "pkill -f termdeb-mir-bridge; pkill -f lomiri; ..."} the command line
+     * of the shell that runs pkill contains *every* one of the patterns, so pkill matched and
+     * killed its own parent with the first pattern and none of the remaining kills ever ran
+     * (reproduced on the device: the shell died with SIGTERM and the rest of the sequence was
+     * lost). A guest that survives into the next session is what makes the second and third
+     * rotation pile another compositor and another bridge on top of the running ones until the
+     * desktop can no longer come up. Without the shell wrapper there is nothing to match, and a
+     * pattern that matches nothing is not an error.
+     *
+     * <p>The proot is matched by this app's own prefix so that an unrelated Termux-based app's
+     * proot (a different uid, which would only produce a "permission denied") is never in the
+     * pattern's way.
+     */
+    private void killGuestProcesses() {
+        String[] patterns = {
+            TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/proot",
+            "termdeb-mir-bridge",
+            "termdeb-desktop-session",
+            "termdeb-desktop",
+            "mir_demo_server",
+            "lomiri",
+            "box64",
+        };
+        for (String pattern : patterns) runPkill(pattern);
+        // Give the kernel a moment to reap them before the new session maps the same files and
+        // binds the same sockets.
+        try {
+            Thread.sleep(400);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void runPkill(String pattern) {
+        try {
+            Process process = new ProcessBuilder("/system/bin/pkill", "-SIGKILL", "-f", pattern)
+                .redirectErrorStream(true)
+                .start();
+            // pkill returns in milliseconds; the bound is only so that a wedged helper cannot hold
+            // up a rotation forever.
+            if (!process.waitFor(3, TimeUnit.SECONDS)) process.destroyForcibly();
+        } catch (Exception e) {
+            Log.w(LOG_TAG, "pkill -f " + pattern + " failed", e);
+        }
+    }
+
+    /**
+     * A configuration change (in particular a rotation) only means the desktop may have to be
+     * restarted at a new size; the decision itself is made from the actual view size, after the
+     * layout that follows this callback.
+     */
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        scheduleSurfaceCheck();
     }
 }

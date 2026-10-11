@@ -72,6 +72,9 @@
 #define CAPTURE_TIMEOUT_MS_DEFAULT 10000u
 /* Consecutive unanswered requests before the shared header is marked stalled. */
 #define CAPTURE_STALL_LIMIT 3u
+/* Consecutive entirely-black captures tolerated before a black frame is published
+   (a desktop that really is blank), once content has been shown before. */
+#define BLACK_FRAMES_BEFORE_PUBLISH 10u
 /* Frames between progress log lines (the log is a diagnostic aid, not a trace). */
 #define FRAME_LOG_INTERVAL 150u
 
@@ -101,6 +104,7 @@ struct bridge {
     struct wl_output *output;
     struct wl_seat *seat;
     struct zwlr_screencopy_manager_v1 *screencopy;
+    struct zwlr_screencopy_manager_v1 *screencopy_v1;
     struct zwp_virtual_keyboard_manager_v1 *vk_manager;
     struct zwlr_virtual_pointer_manager_v1 *vp_manager;
     struct zwp_virtual_keyboard_v1 *keyboard;
@@ -124,6 +128,11 @@ struct bridge {
     unsigned capture_timeout_ms;
     unsigned stalls;
     uint64_t frames_written;
+
+    /* Whether a frame with real content has ever been published, and how many
+       consecutive captures came back entirely black. */
+    bool content_published;
+    unsigned consecutive_black;
 
     /* Progress diagnostics: fingerprint of the last reported frame and how many
        consecutive reports showed no change. */
@@ -243,6 +252,17 @@ static int connect_input_socket(struct bridge *b, const char *name) {
         close(fd);
         return -1;
     }
+
+    /* Non-blocking from here on. The main loop drains this socket after poll() says
+       it is readable, and a blocking fd would put an end to the whole bridge the
+       moment the drain loop reads once too often: the final read() of the drain
+       finds no data and blocks forever, so no frame is ever captured again and no
+       input is injected again - the desktop freezes mid-screen while every process
+       involved stays happily alive. That is exactly what made the desktop go black
+       and unresponsive after the first touch. */
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
     b->input_fd = fd;
     return 0;
 }
@@ -477,6 +497,28 @@ static uint64_t sampled_frame_fingerprint(struct bridge *b) {
     return hash;
 }
 
+/* The same "is there anything on screen" check, but on the capture buffer itself,
+   so it can be done *before* a frame is published into the framebuffer. */
+static uint32_t sample_shm_nonblack(struct bridge *b, uint32_t *sampled) {
+    const uint8_t *p;
+    size_t pixels, step, i, off;
+    uint32_t nonblack = 0, count = 0;
+
+    if (sampled) *sampled = 0;
+    if (!b->have_buffer || !b->shm_data || !b->buf_width || !b->buf_stride) return 0;
+    p = b->shm_data;
+    pixels = (size_t)b->buf_width * b->buf_height;
+    step = pixels / 4096u;
+    if (step < 1) step = 1;
+    for (i = 0; i < pixels; i += step) {
+        off = (i / b->buf_width) * b->buf_stride + (i % b->buf_width) * 4;
+        count++;
+        if (p[off] || p[off + 1] || p[off + 2]) nonblack++;
+    }
+    if (sampled) *sampled = count;
+    return nonblack;
+}
+
 /* ------------------------------------------------------------------ screencopy */
 
 /* Ask the compositor to render the captured output into our wl_shm buffer. This
@@ -528,19 +570,43 @@ static void sc_ready(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32_
     (void)tv_sec_lo;
     (void)tv_nsec;
     struct bridge *b = data;
+
+    uint32_t sampled = 0;
+    uint32_t nonblack = sample_shm_nonblack(b, &sampled);
+    bool black = (nonblack == 0);
+    if (black) b->consecutive_black++;
+    else b->consecutive_black = 0;
+
+    /* Never paint a black frame over real content. The compositor's first captures
+       are black because the shell has not drawn anything yet, and the first capture
+       after a re-attach is black as well. Publishing those would hide the app's own
+       "starting" state behind a black screen; and once content *has* been shown, a
+       single black capture (the desktop going idle, or a re-attach) would replace a
+       perfectly good desktop with a black one that never comes back - an idle
+       desktop produces no further frame to correct it with. A desktop that really is
+       blank is published after a few consecutive black captures. */
+    if (black && (!b->content_published || b->consecutive_black < BLACK_FRAMES_BEFORE_PUBLISH)) {
+        if (b->consecutive_black == 1)
+            log_msg("captured frame is entirely black; not publishing it - the desktop "
+                    "has nothing on screen yet");
+        sc_finish(b);
+        return;
+    }
+    if (black)
+        log_msg("WARNING: the compositor has served %u black frames in a row; the desktop "
+                "is blank", b->consecutive_black);
+
     copy_frame_to_fb(b);
+    if (!black) b->content_published = true;
     b->frame_ready = true;
     b->frames_written++;
     if (b->frames_written == 1 || (b->frames_written % FRAME_LOG_INTERVAL) == 0) {
-        uint32_t sampled = 0;
-        uint32_t nonblack = sampled_nonblack_pixels(b, &sampled);
         uint64_t fingerprint = sampled_frame_fingerprint(b);
         log_msg("frame %u captured (%ux%u, %u sampled pixels, %u non-black)",
                 (unsigned)b->frames_written, b->buf_width, b->buf_height,
-                (unsigned)sampled, nonblack);
+                sampled, nonblack);
         if (nonblack == 0) {
-            log_msg("WARNING: the captured frame is entirely black; the compositor "
-                    "has no desktop content to show yet");
+            log_msg("WARNING: the published frame is entirely black");
         } else if (fingerprint == b->last_fingerprint) {
             /* Same picture as the last report: either a genuinely static screen
                (idle desktop, a solid wallpaper) or a compositor that stopped
@@ -626,8 +692,9 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
            compositor offers: the copy request is sent after buffer_done from
            version 3 on, and immediately after buffer below that. */
         b->sc_version = version < 3 ? version : 3;
-        b->screencopy = wl_registry_bind(registry, name, &zwlr_screencopy_manager_v1_interface,
+        b->screencopy_v1 = wl_registry_bind(registry, name, &zwlr_screencopy_manager_v1_interface,
                                          b->sc_version);
+        b->screencopy = b->screencopy_v1;
     } else if (strcmp(interface, zwp_virtual_keyboard_manager_v1_interface.name) == 0) {
         b->vk_manager = wl_registry_bind(registry, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
     } else if (strcmp(interface, zwlr_virtual_pointer_manager_v1_interface.name) == 0) {
@@ -861,15 +928,22 @@ int main(int argc, char **argv) {
                 log_msg("input socket connected");
         } else if (ret > 0 && nfds == 2 && (pfds[1].revents & POLLIN)) {
             uint8_t buf[INPUT_RECORD_SIZE * 32];
-            /* Drain whatever is available, then process whole records. */
+            /* Drain whatever is available, then process whole records. The socket is
+               non-blocking, so running out of data ends the drain instead of blocking. */
             for (int i = 0; i < 64; i++) {
                 ssize_t n = read(b.input_fd, buf, sizeof(buf));
-                if (n <= 0) {
-                    if (n == 0) {
-                        log_msg("input socket closed by the app");
-                        close(b.input_fd);
-                        b.input_fd = -1;
-                    }
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break; /* drained */
+                    if (errno == EINTR) continue;
+                    log_msg("input read failed (%s); dropping the client", strerror(errno));
+                    close(b.input_fd);
+                    b.input_fd = -1;
+                    break;
+                }
+                if (n == 0) {
+                    log_msg("input socket closed by the app");
+                    close(b.input_fd);
+                    b.input_fd = -1;
                     break;
                 }
                 for (ssize_t off = 0; off + (ssize_t)INPUT_RECORD_SIZE <= n; off += INPUT_RECORD_SIZE)

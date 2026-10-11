@@ -70,6 +70,12 @@ public final class LomiriDesktopDisplay {
     /** The producer gave up; {@link #getProducerReason()} says why. */
     public static final int FLAG_PRODUCER_ERROR = 0x4;
 
+    /**
+     * How recently the guest producer must have written the framebuffer for the header it
+     * left there to be trusted. A running producer publishes a frame many times a second.
+     */
+    private static final long PRODUCER_FRESHNESS_MS = 30_000L;
+
     /** Producer states, as reported through the shared header. */
     public static final int STATE_STARTING = 0;
     public static final int STATE_STREAMING = 1;
@@ -91,6 +97,18 @@ public final class LomiriDesktopDisplay {
     private final int mMaxWidth;
     private final int mMaxHeight;
 
+    /**
+     * The geometry published in the header - the size the guest renders at.
+     *
+     * <p>Deliberately separate from {@link #mMaxWidth}/{@link #mMaxHeight}: those only bound
+     * what the mapping can hold, and the mapping has to cover every size the window can take
+     * (both orientations of the screen, in one mapping that survives a rotation). The desktop
+     * itself always renders at exactly the size it is shown in, so that it fills the window
+     * edge to edge instead of being letterboxed into it as a small centred card.
+     */
+    private int mGeometryWidth;
+    private int mGeometryHeight;
+
     private RandomAccessFile mRandomAccessFile;
     private FileChannel mChannel;
     private MappedByteBuffer mMap;
@@ -101,6 +119,22 @@ public final class LomiriDesktopDisplay {
     private int mFrameWidth;
     private int mFrameHeight;
     private int mLastSeq = -1;
+    /** Polls seen since the producer's sequence number last moved. */
+    private int mUnchangedPolls;
+    @Nullable
+    private String mLastRejectReason;
+
+    /**
+     * Set when a guest session is (re)started at a new geometry: until the new session's
+     * first real frame arrives, the caller is showing the frame of the session that was
+     * replaced - at a geometry that no longer matches the surface. The view uses this to
+     * scale that frame to fill the new surface instead of letterboxing it into a strip in
+     * the middle of the screen, which is what a rotation used to look like.
+     */
+    private volatile boolean mNewSessionPending;
+
+    /** How many consecutive all-black frames were skipped while waiting for the new session. */
+    private int mSkippedBlankFrames;
 
     private LocalServerSocket mInputServer;
     private volatile LocalSocket mInputClient;
@@ -111,6 +145,9 @@ public final class LomiriDesktopDisplay {
         mFramebufferFile = new File(runtimeDir, FB_FILE_NAME);
         mMaxWidth = maxWidth;
         mMaxHeight = maxHeight;
+        // Provisional: replaced by the real window size (setGeometry) before a session starts.
+        mGeometryWidth = maxWidth;
+        mGeometryHeight = maxHeight;
     }
 
     public static File runtimeDir(File appFilesDir) {
@@ -149,9 +186,48 @@ public final class LomiriDesktopDisplay {
         // terminal). Its header is live state - the geometry it started with, the
         // frame counter and the producer flags - so it is left untouched. Zeroing it
         // here would drop the producer's "ready" flag and the view would never present
-        // another frame. The header is (re)initialised by resetProducer() when a new
+        // another frame. The header is (re)initialised when a new guest session is started
+        // (setGeometry() before the first one, beginNewSession() for every restart).
         // guest session is actually being started.
         boolean producerHeader = mHeader.getInt(0) == MAGIC && mHeader.getInt(4) == VERSION;
+        if (producerHeader) {
+            // A live producer's header is kept, but only while the geometry it describes
+            // actually fits this mapping: an Activity re-created with different display
+            // metrics would otherwise map a file smaller than the frame it is asked to
+            // read, and every frame would be rejected as out of range.
+            int width = mHeader.getInt(8);
+            int height = mHeader.getInt(12);
+            int stride = mHeader.getInt(16);
+            long needed = (long) HEADER_SIZE + (long) height * stride;
+            // The mapping is a flat byte array that covers both orientations of the screen.
+            // A frame is stored contiguously (height rows of stride bytes), so the only real
+            // constraint is that its byte size fits the mapping - not that each dimension is
+            // individually within the max. A portrait geometry whose height exceeds mMaxHeight
+            // is fine when its area does, because mMaxWidth*mMaxHeight is the capacity of the
+            // larger*smaller landscape mapping, and a portrait frame's area can be smaller.
+            if (width <= 0 || height <= 0 || stride < width * 4 || needed > length) {
+                Log.w(LOG_TAG, "Discarding a producer header that does not fit this mapping: "
+                    + width + "x" + height + " stride=" + stride);
+                producerHeader = false;
+            } else {
+                // The geometry the running session started with: adopting it lets the Activity
+                // compare it against the current window size and restart the desktop when the
+                // window has changed (rotation) while it was away.
+                mGeometryWidth = width;
+                mGeometryHeight = height;
+            }
+        }
+        // A header left behind by a session that has since died describes pixels nobody will
+        // ever update again. Presenting them - and the last frame of a session that died
+        // while the compositor was serving black is itself black - paints an unexplained
+        // black screen over a guest that has not even started, which is exactly what makes a
+        // broken desktop indistinguishable from one that is still coming up.
+        if (producerHeader && !producerWasWritingRecently()) {
+            Log.i(LOG_TAG, "Discarding a stale producer header: the framebuffer has not been "
+                + "written for more than " + (PRODUCER_FRESHNESS_MS / 1000) + "s");
+            producerHeader = false;
+        }
+
         if (!producerHeader) publishHeader();
 
         Log.i(LOG_TAG, "Framebuffer mapped: " + mFramebufferFile + " (" + length + " bytes)"
@@ -159,32 +235,142 @@ public final class LomiriDesktopDisplay {
     }
 
     /**
+     * Whether the guest producer has written the framebuffer recently enough for its header
+     * to describe a session that is still alive. A live producer re-captures and re-publishes
+     * a frame many times a second, so the file's modification time follows it closely; a
+     * producer that has stopped leaves it frozen at the moment it died.
+     */
+    private boolean producerWasWritingRecently() {
+        long lastWrite = mFramebufferFile.lastModified();
+        return lastWrite > 0 && System.currentTimeMillis() - lastWrite <= PRODUCER_FRESHNESS_MS;
+    }
+
+    /**
      * Publish the initial header (geometry, zero frame counter, no flags) so the guest
      * bridge can pick a matching output size. Called for a brand new framebuffer and by
-     * {@link #resetProducer()} right before a new guest session is started.
+     * {@link #beginNewSession(int, int)} (or before the very first session is started).
      */
     private void publishHeader() {
         if (mHeader == null) return;
         mHeader.putInt(0, MAGIC);
+        // The header carries the geometry the guest should render at (not the mapping's
+        // capacity): the desktop is rendered at the size it is shown in, and the frame is
+        // then a 1:1 copy of that area rather than a card letterboxed into the window.
         mHeader.putInt(4, VERSION);
-        mHeader.putInt(8, mMaxWidth);
-        mHeader.putInt(12, mMaxHeight);
-        mHeader.putInt(16, mMaxWidth * 4);
+        mHeader.putInt(8, mGeometryWidth);
+        mHeader.putInt(12, mGeometryHeight);
+        mHeader.putInt(16, mGeometryWidth * 4);
         mHeader.putInt(20, FORMAT_ARGB_8888);
         mHeader.putInt(24, 0);
         mHeader.putInt(28, 0);
     }
 
     /**
-     * Start from a clean header. Only for the moment a new guest session is launched:
-     * the producer then re-publishes its own geometry and flags as it starts.
+     * Publish the size the guest session should render at - the size of the area the desktop
+     * is shown in, so that the desktop fills it 1:1 instead of being letterboxed into it.
+     *
+     * <p>Only valid <b>before</b> a guest session is started: the compositor fixes its output
+     * size once, while it starts, from the geometry published here. Like
+     * {@link #setGeometry(int, int)} this rewrites the whole header (the guest re-publishes its own
+     * frame counter and flags as it comes up), so it must not be called under a live producer.
+     *
+     * @return whether the geometry was accepted (it has to fit this mapping).
      */
-    public synchronized void resetProducer() {
-        if (mMap == null) return;
-        mLastSeq = -1;
-        publishHeader();
-        Log.i(LOG_TAG, "Framebuffer reset for a new guest session: "
-            + mMaxWidth + "x" + mMaxHeight);
+    public synchronized boolean setGeometry(int width, int height) {
+        if (width <= 0 || height <= 0) {
+            Log.w(LOG_TAG, "Ignoring unusable desktop geometry " + width + "x" + height);
+            return false;
+        }
+        // The mapping is a flat byte array (header + maxWidth*maxHeight*4 pixel bytes),
+        // and a frame is stored contiguously (height rows of width*4 bytes). A frame fits
+        // as long as its pixel count does not exceed the mapping's pixel capacity, so a
+        // portrait geometry whose height exceeds mMaxHeight is still fine when its area
+        // fits. This lets the desktop render in the current orientation instead of being
+        // locked to the max*min landscape geometry that the mapping was sized for.
+        long framePixels = (long) width * height;
+        long mapPixels = (long) mMaxWidth * mMaxHeight;
+        if (framePixels > mapPixels) {
+            Log.w(LOG_TAG, "Desktop geometry " + width + "x" + height
+                + " does not fit the mapping (max " + mMaxWidth + "x" + mMaxHeight + ")");
+            return false;
+        }
+        if (width == mGeometryWidth && height == mGeometryHeight) return true;
+        mGeometryWidth = width;
+        mGeometryHeight = height;
+        if (mHeader != null) publishHeader();
+        Log.i(LOG_TAG, "Desktop geometry set to " + width + "x" + height);
+        return true;
+    }
+
+    /** The geometry a guest session renders at (as published in the header). */
+    public synchronized int getGeometryWidth() {
+        return mGeometryWidth;
+    }
+
+    /** The geometry a guest session renders at (as published in the header). */
+    public synchronized int getGeometryHeight() {
+        return mGeometryHeight;
+    }
+
+    /**
+     * Whether a new guest session is being started and the surface still shows the previous
+     * session's frame (see {@link #mNewSessionPending}).
+     */
+    public boolean isNewSessionPending() {
+        return mNewSessionPending;
+    }
+
+    /**
+     * Whether a frame of this size fits the shared framebuffer this display maps.
+     *
+     * <p>The mapping is a flat byte array ({@code header + maxWidth*maxHeight*4} pixel bytes) and
+     * a frame is stored contiguously, so a portrait frame whose height exceeds maxHeight is still
+     * fine as long as its pixel count does not exceed the mapping's capacity.
+     */
+    public synchronized boolean fitsGeometry(int width, int height) {
+        return width > 0 && height > 0 && (long) width * height <= (long) mMaxWidth * mMaxHeight;
+    }
+
+    /**
+     * Start a new guest session on a <b>brand new</b> framebuffer file.
+     *
+     * <p>Replacing the file rather than reusing it is what makes a restart (a rotation) safe. A
+     * session that is being replaced may still have its bridge running for a while - a process the
+     * app could not kill, or a kill that lost a race - and that bridge holds the old file mapped
+     * and keeps publishing frames into it, laid out with the OLD geometry's row length. Writing
+     * into a file nobody reads any more is harmless. Reusing the file put those stale frames into
+     * the very bytes the NEW geometry describes, and the app then read them as
+     * {@code height * newStride} bytes: it showed the left-hand part of each of the old rows, i.e.
+     * a desktop occupying a fraction of the screen, which is exactly what a rotation used to look
+     * like.
+     *
+     * <p>Only for the moment a new session is launched: the guest resolves the path when its bridge
+     * starts, so the new session maps the new file, and its own header is published here first.
+     *
+     * @return whether the new framebuffer was created (the geometry has to fit this mapping).
+     */
+    public synchronized boolean beginNewSession(int width, int height) {
+        if (!fitsGeometry(width, height)) {
+            Log.w(LOG_TAG, "Not replacing the framebuffer: geometry " + width + "x" + height
+                + " does not fit the mapping (max " + mMaxWidth + "x" + mMaxHeight + ")");
+            return false;
+        }
+        closeFramebuffer();
+        if (mFramebufferFile.exists() && !mFramebufferFile.delete())
+            Log.w(LOG_TAG, "Could not remove the previous framebuffer " + mFramebufferFile
+                + "; it is reused, so a producer that outlived its session can still be seen");
+        mNewSessionPending = true;
+        mSkippedBlankFrames = 0;
+        mGeometryWidth = width;
+        mGeometryHeight = height;
+        try {
+            open();
+        } catch (IOException e) {
+            Log.e(LOG_TAG, "Could not create the framebuffer for the new session", e);
+            return false;
+        }
+        Log.i(LOG_TAG, "New framebuffer for a new guest session: " + width + "x" + height);
+        return mMap != null;
     }
 
     public synchronized boolean isProducerReady() {
@@ -261,26 +447,66 @@ public final class LomiriDesktopDisplay {
 
     @Nullable
     public synchronized Bitmap pollFrame() {
-        if (mMap == null) return null;
-        if (mHeader.getInt(0) != MAGIC) return null;
-        if ((mHeader.getInt(28) & FLAG_PRODUCER_READY) == 0) return null;
+        if (mMap == null) {
+            reject("the framebuffer is not mapped");
+            return null;
+        }
+        if (mHeader.getInt(0) != MAGIC || mHeader.getInt(4) != VERSION) {
+            reject("the header is not a published framebuffer (magic 0x" + Integer.toHexString(mHeader.getInt(0))
+                + ", version " + mHeader.getInt(4) + ")");
+            return null;
+        }
 
+        // A frame is identified by its sequence number, not by the producer's "ready"
+        // flag. That flag is published once, when the bridge opens the framebuffer, and
+        // the app clears the header before starting a session (beginNewSession): any
+        // producer that was already running then keeps writing frames that carry no
+        // flag at all, and requiring the flag made the view ignore every one of them - a
+        // black screen over a guest that was rendering perfectly well. The sequence
+        // number is what really proves a frame is there: the producer publishes it only
+        // after the pixels are complete.
         int seq = mHeader.getInt(24);
         /* The producer publishes seq == 0 with an untouched (all zero) framebuffer.
            Presenting that would paint a black desktop over the previous frame and
            make a starting or broken guest look like a black screen. */
-        if (seq <= 0 || seq == mLastSeq) return null;
+        if (seq <= 0) {
+            reject("the producer has not published a frame yet (seq " + seq + ")");
+            return null;
+        }
+        if (seq == mLastSeq) {
+            /* The header publishes a new sequence number on every completed frame, so a
+               sequence number that never advances means this side is not seeing the
+               producer's writes at all - not that the desktop is idle. Saying so is the
+               difference between "waiting for the guest" and "presenting a frozen file".
+
+               This side polls far faster than the guest publishes (the guest is a software
+               compositor on llvmpipe), so an unchanged sequence number is the normal case for
+               most polls: report it only at the first poll and then rarely, instead of once per
+               poll, which used to write hundreds of lines a second. */
+            mUnchangedPolls++;
+            if (mUnchangedPolls == 1 || mUnchangedPolls == 300 || mUnchangedPolls == 3000) {
+                Log.w(LOG_TAG, "No new frame to present: the producer's sequence number is still "
+                    + seq + " after " + mUnchangedPolls + " polls");
+            }
+            return null;
+        }
+        mUnchangedPolls = 0;
 
         int width = mHeader.getInt(8);
         int height = mHeader.getInt(12);
         int stride = mHeader.getInt(16);
         int format = mHeader.getInt(20);
-        if (format != FORMAT_ARGB_8888 || width <= 0 || height <= 0) return null;
+        if (format != FORMAT_ARGB_8888 || width <= 0 || height <= 0) {
+            reject("the frame description is unusable (" + width + "x" + height
+                + " format=" + format + ")");
+            return null;
+        }
 
         long frameBytes = (long) height * stride;
         long mapCapacity = (long) HEADER_SIZE + (long) mMaxWidth * mMaxHeight * 4;
         if (stride < (long) width * 4 || HEADER_SIZE + frameBytes > mapCapacity) {
-            Log.w(LOG_TAG, "Frame geometry out of range: " + width + "x" + height + " stride=" + stride);
+            reject("the frame does not fit this mapping (" + width + "x" + height
+                + " stride=" + stride + ", mapping " + mapCapacity + " bytes)");
             return null;
         }
 
@@ -301,8 +527,60 @@ public final class LomiriDesktopDisplay {
             return null;
         }
 
+        /* A session that has just been restarted publishes black frames before its shell has
+           drawn anything: the compositor, the bridge and the shell all start at once, and the
+           first captures are of an empty scene. Presenting those would replace the desktop the
+           user was looking at with a black screen for the whole come-up (measured on the
+           device: this is what made a rotation flash black before the desktop reappeared).
+           While a fresh session is pending, a frame that is entirely black is therefore
+           skipped, and the previous session's frame stays on screen until the new desktop has
+           actually drawn something. */
+        if (mNewSessionPending && frameLooksBlank(mFrame)) {
+            mSkippedBlankFrames++;
+            if (mSkippedBlankFrames == 1 || mSkippedBlankFrames == 900) {
+                Log.i(LOG_TAG, "Not presenting an all-black frame from the starting guest "
+                    + "(" + mSkippedBlankFrames + " so far); the previous desktop stays on screen");
+            }
+            return null;
+        }
+        mNewSessionPending = false;
+
         mLastSeq = seq;
         return mFrame;
+    }
+
+    /**
+     * Whether a copied frame is entirely black, sampled on a coarse grid.
+     *
+     * <p>Only used to decide whether a session that is still starting has drawn anything yet;
+     * a grid is enough for that, and it is far cheaper than walking a multi-megabyte frame.
+     */
+    private static boolean frameLooksBlank(@Nullable Bitmap frame) {
+        if (frame == null) return true;
+        int width = frame.getWidth();
+        int height = frame.getHeight();
+        if (width <= 0 || height <= 0) return true;
+        for (int row = 0; row < 5; row++) {
+            int y = Math.min(height - 1, (int) ((row + 0.5f) * height / 5f));
+            for (int column = 0; column < 5; column++) {
+                int x = Math.min(width - 1, (int) ((column + 0.5f) * width / 5f));
+                if ((frame.getPixel(x, y) & 0x00FFFFFF) != 0) return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Note why a poll produced no frame, once per distinct reason.
+     *
+     * <p>A view that never gets a frame is otherwise indistinguishable from one whose
+     * frames are being rejected, and "the desktop is black" covers both waiting for a
+     * guest that is still starting and presenting a file the producer stopped updating.
+     */
+    private void reject(String reason) {
+        if (reason.equals(mLastRejectReason)) return;
+        mLastRejectReason = reason;
+        Log.w(LOG_TAG, "No frame to present: " + reason);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -312,10 +590,30 @@ public final class LomiriDesktopDisplay {
     /** Start the abstract AF_UNIX server the guest bridge connects to for input injection. */
     public synchronized void startInputServer() {
         if (mInputServer != null) return;
-        try {
-            mInputServer = new LocalServerSocket(INPUT_SOCKET_NAME);
-        } catch (IOException e) {
-            Log.e(LOG_TAG, "Could not create input socket " + INPUT_SOCKET_NAME, e);
+        /* An Activity that is being recreated (a rotation on some devices, split screen,
+           ...) can race its predecessor's close(): the abstract name only becomes free
+           once the old socket has actually been closed, and a bridge that cannot connect
+           means no touch and no keyboard for the whole session. Retry briefly instead of
+           giving up on the first collision. */
+        for (int attempt = 0; attempt < 5 && mInputServer == null; attempt++) {
+            if (attempt > 0) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            try {
+                mInputServer = new LocalServerSocket(INPUT_SOCKET_NAME);
+            } catch (IOException e) {
+                Log.w(LOG_TAG, "Could not create input socket " + INPUT_SOCKET_NAME
+                    + " (attempt " + (attempt + 1) + "): " + e.getMessage());
+            }
+        }
+        if (mInputServer == null) {
+            Log.e(LOG_TAG, "Giving up on the input socket " + INPUT_SOCKET_NAME
+                + "; the desktop will not receive touch or keyboard input");
             return;
         }
 
@@ -343,8 +641,15 @@ public final class LomiriDesktopDisplay {
 
     /** Send a touch event; coordinates are in frame pixels. */
     public void sendTouch(int action, float x, float y) {
-        int px = Math.max(0, Math.min(mMaxWidth - 1, Math.round(x)));
-        int py = Math.max(0, Math.min(mMaxHeight - 1, Math.round(y)));
+        /* Clamped to the frame that is actually being produced, not to the mapping: the
+           mapping covers both orientations of the screen, and a coordinate beyond the
+           frame would put the guest's pointer outside its output. */
+        int maxX = (mFrameWidth > 0 ? mFrameWidth : mGeometryWidth) - 1;
+        int maxY = (mFrameHeight > 0 ? mFrameHeight : mGeometryHeight) - 1;
+        if (maxX < 0) maxX = 0;
+        if (maxY < 0) maxY = 0;
+        int px = Math.max(0, Math.min(maxX, Math.round(x)));
+        int py = Math.max(0, Math.min(maxY, Math.round(y)));
         sendRecord(INPUT_TYPE_TOUCH, action, px, py, 0, 0);
     }
 
@@ -409,9 +714,17 @@ public final class LomiriDesktopDisplay {
             mInputAcceptThread = null;
         }
         closeInputClient();
+        closeFramebuffer();
+    }
 
+    /** Unmap and close the shared framebuffer; the input socket is left alone. */
+    private synchronized void closeFramebuffer() {
         mFrame = null;
+        mFrameWidth = 0;
+        mFrameHeight = 0;
         mLastSeq = -1;
+        mUnchangedPolls = 0;
+        mSkippedBlankFrames = 0;
         mHeader = null;
         mPixels = null;
         mMap = null;

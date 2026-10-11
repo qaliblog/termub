@@ -32,6 +32,61 @@ log() { echo "TermDeb desktop[guest]: $*"; }
 FB_PATH="${TERMDEB_DESKTOP_FB:-/run/termdeb/fb.buf}"
 INPUT_SOCKET="${TERMDEB_DESKTOP_INPUT_SOCKET:-termdeb-desktop-input}"
 
+# Used by the Wayland readiness probe; absent python3 degrades to a socket-file test.
+PYTHON_BIN="$(command -v python3 2>/dev/null || true)"
+
+# List the Wayland sockets Mir has created so far, oldest name first.
+wayland_sockets() {
+  for _sock in "${XDG_RUNTIME_DIR}"/wayland-*; do
+    [ -S "${_sock}" ] && printf '%s\n' "${_sock}"
+  done
+}
+
+# Wait until a Wayland socket appears that is not in the "known" list. When a
+# pid is given, stop waiting as soon as it exits: a server that died during
+# startup never publishes a socket, and waiting out the whole timeout for it only
+# delays the report (and the retry).
+wait_for_new_socket() {
+  local known="$1" limit="$2" watch_pid="${3:-}" _sock
+  for _ in $(seq 1 "${limit}"); do
+    for _sock in $(wayland_sockets); do
+      case " ${known} " in
+        *" ${_sock} "*) ;;
+        *) printf '%s' "${_sock}"; return 0 ;;
+      esac
+    done
+    if [ -n "${watch_pid}" ] && ! kill -0 "${watch_pid}" 2>/dev/null; then
+      return 1
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+# Is a Wayland socket actually *accepting connections*? The socket file alone is
+# not enough: it exists from the moment the server creates it, but connect() is
+# refused until the server listens, so a server that is still starting up would be
+# reported as ready and the client would die on the first frame. python3 ships in
+# the guest; without it the file test is all that is available.
+#
+# These helpers are defined here, before every use, because these sections are
+# evaluated in order: a definition further down is not available when the session
+# and system buses above are set up.
+socket_accepts_connections() {
+  local sock="$1"
+  [ -S "${sock}" ] || return 1
+  [ -n "${PYTHON_BIN}" ] || return 0
+  "${PYTHON_BIN}" -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(1.0)
+try:
+    s.connect(sys.argv[1])
+except OSError:
+    sys.exit(1)
+' "${sock}" >/dev/null 2>&1
+}
+
 # Weak symbol entry point for the input platform Mir needs (see below).
 MIR_INPUT_LIB="termdeb:input-stub"
 
@@ -53,6 +108,9 @@ chmod 700 "${XDG_RUNTIME_DIR}" 2>/dev/null || true
 # and never finishes starting. The Android guest has no login session, so start a
 # bus of our own unless the app already provided one.
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-daemon >/dev/null 2>&1; then
+  # Same reason as the Wayland sockets below: a socket left by a previous session
+  # must not be reused.
+  rm -f "${XDG_RUNTIME_DIR}/bus" 2>/dev/null || true
   _bus_addr="$(dbus-daemon --session --fork --print-address=1 \
     --address="unix:path=${XDG_RUNTIME_DIR}/bus" 2>/dev/null || true)"
   if [ -n "${_bus_addr}" ]; then
@@ -71,13 +129,66 @@ fi
 # for logind, cannot resolve the app ids the launcher asks about, and never gets a
 # user session. A guest has no bus running, so start one (time-boxed: a broken or
 # slow bus must not hold up the desktop).
-if [ ! -S /run/dbus/system_bus_socket ] && command -v dbus-daemon >/dev/null 2>&1; then
+#
+# `dbus-daemon --system` cannot work here. It drops privileges and capabilities,
+# and proot refuses both:
+#   Failed to set fd limit to 65536: Operation not permitted
+#   Failed to start message bus: Failed to drop capabilities: Operation not permitted
+# Worse, the exit status is still 0 because the failure happens in the forked
+# child, so a "did the socket appear?" check is the only way to notice - and with
+# only `--system` it silently never did. Every system-bus client then fell back to
+#   Unable to get system bus: Could not connect: No such file or directory
+# (measured: the panel's clock indicator, i.e. an empty dark panel).
+#
+# A daemon started from our own config listens on the *same* path but skips the
+# privilege-dropping path completely, which is what makes the system bus reachable.
+SYSTEM_BUS_CONF="/run/dbus/termdeb-system.conf"
+start_system_bus() {
   mkdir -p /run/dbus 2>/dev/null || true
+  cat > "${SYSTEM_BUS_CONF}" <<'CONF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=/run/dbus/system_bus_socket</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow user="*"/>
+    <allow own="*"/>
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow receive_sender="*"/>
+    <allow eavesdrop="true"/>
+  </policy>
+</busconfig>
+CONF
+  if timeout 15 dbus-daemon --config-file="${SYSTEM_BUS_CONF}" --fork --nopidfile >/dev/null 2>&1 &&
+     [ -S /run/dbus/system_bus_socket ]; then
+    log "System bus started at /run/dbus/system_bus_socket (proot-safe config)"
+    return 0
+  fi
+  # A guest that does not refuse the privilege drop (a real root user) can still
+  # use the stock system configuration.
   if timeout 15 dbus-daemon --system --fork --nopidfile >/dev/null 2>&1 &&
      [ -S /run/dbus/system_bus_socket ]; then
     log "System bus started at /run/dbus/system_bus_socket"
+    return 0
+  fi
+  log "WARNING: could not start a system D-Bus; logind/AccountsService stay unreachable"
+  return 1
+}
+
+if command -v dbus-daemon >/dev/null 2>&1; then
+  SYSTEM_BUS_UNIX="/run/dbus/system_bus_socket"
+  # Presence of the socket file proves nothing: the daemon of a previous session
+  # leaves its socket behind, and clients then get
+  #   Unable to get system bus: Could not connect: Connection refused
+  # (measured). Only a socket that actually accepts a connection is a running bus.
+  if [ -n "${PYTHON_BIN}" ] && socket_accepts_connections "${SYSTEM_BUS_UNIX}"; then
+    log "System bus already running at ${SYSTEM_BUS_UNIX}"
   else
-    log "WARNING: could not start a system D-Bus; logind/AccountsService stay unreachable"
+    # A leftover socket file would make the new daemon fail to listen at all.
+    [ -e "${SYSTEM_BUS_UNIX}" ] && rm -f "${SYSTEM_BUS_UNIX}" 2>/dev/null
+    start_system_bus || true
   fi
 fi
 
@@ -104,6 +215,18 @@ pkill -f mir_demo_server 2>/dev/null || true
 pkill -f lomiri-system-compositor 2>/dev/null || true
 sleep 1
 
+# A killed compositor leaves its socket (and lock file) behind, and a leftover
+# socket is indistinguishable from a live one to `test -S`. Everything that waits
+# for a compositor would then accept the dead socket immediately:
+#   * the shell is pointed at a socket nobody listens on and dies on its first
+#     frame (lomiri.log: "Failed to connect to Wayland display 'wayland-0'",
+#     desktop-app.log: "Failed to create wl_display (Connection refused)"),
+#   * the bridge reports "cannot connect to the compositor".
+# Measured on the device: this is what made the *second* desktop session come up
+# blank (the previous run's wayland-0/wayland-1 were still in the runtime dir), so
+# remove them before anything is started.
+rm -f "${XDG_RUNTIME_DIR}"/wayland-* 2>/dev/null || true
+
 cleanup() {
   log "Shutting down desktop..."
   [ -n "${APP_PID:-}" ] && kill "${APP_PID}" 2>/dev/null || true
@@ -113,28 +236,6 @@ cleanup() {
   [ -n "${MIR_PID:-}" ] && kill "${MIR_PID}" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
-
-# List the Wayland sockets Mir has created so far, oldest name first.
-wayland_sockets() {
-  for _sock in "${XDG_RUNTIME_DIR}"/wayland-*; do
-    [ -S "${_sock}" ] && printf '%s\n' "${_sock}"
-  done
-}
-
-# Wait until a Wayland socket appears that is not in the "known" list.
-wait_for_new_socket() {
-  local known="$1" limit="$2" _sock
-  for _ in $(seq 1 "${limit}"); do
-    for _sock in $(wayland_sockets); do
-      case " ${known} " in
-        *" ${_sock} "*) ;;
-        *) printf '%s' "${_sock}"; return 0 ;;
-      esac
-    done
-    sleep 0.5
-  done
-  return 1
-}
 
 # ---- 1. Outer Mir server (virtual output, software rendering) ---------------
 #
@@ -176,8 +277,10 @@ MIR_PID=$!
 # discover it instead of assuming a name. --host-socket from Mir 1.x does not
 # exist in Mir 2.20 and would make the server reject the whole invocation.
 OUTER_SOCKET=""
-for _ in $(seq 1 40); do
-  OUTER_SOCKET="$(wayland_sockets | head -1)"
+for _ in $(seq 1 60); do
+  for _sock in $(wayland_sockets); do
+    if socket_accepts_connections "${_sock}"; then OUTER_SOCKET="${_sock}"; break; fi
+  done
   [ -n "${OUTER_SOCKET}" ] && break
   if ! kill -0 "${MIR_PID}" 2>/dev/null; then
     log "ERROR: the Mir compositor (${MIR_BIN}) exited during startup."
@@ -213,8 +316,13 @@ for candidate in lomiri lomiri-system-compositor; do
   if command -v "${candidate}" >/dev/null 2>&1; then LOMIRI_BIN="${candidate}"; break; fi
 done
 
-if [ -n "${LOMIRI_BIN}" ]; then
-  log "Starting Lomiri shell: ${LOMIRI_BIN} (nested on ${OUTER_DISPLAY})"
+# Start the shell once, and wait for the socket of the Mir server it creates for
+# its own clients (wayland-1 when the outer server holds wayland-0). Communication
+# with the caller happens through LOMIRI_PID and LOMIRI_SOCKET: a non-empty
+# LOMIRI_SOCKET means the shell came up.
+LOMIRI_SOCKET=""
+start_lomiri_shell() {
+  LOMIRI_SOCKET=""
   LOMIRI_ENV=(
     "MIR_SERVER_WAYLAND_HOST=${OUTER_DISPLAY}"
     "MIR_SERVER_PLATFORM_DISPLAY_LIBS=mir:wayland"
@@ -236,16 +344,32 @@ if [ -n "${LOMIRI_BIN}" ]; then
   env "${LOMIRI_ENV[@]}" "${LOMIRI_BIN}" --mode=full-shell \
     >"${XDG_RUNTIME_DIR}/lomiri.log" 2>&1 &
   LOMIRI_PID=$!
+  LOMIRI_SOCKET="$(wait_for_new_socket "${OUTER_SOCKET}" 40 "${LOMIRI_PID}" || true)"
+}
 
-  # The nested server creates its own Wayland socket (wayland-1 when the outer
-  # server holds wayland-0). The shell's own clients - applications launched from
-  # the desktop - have to talk to *that* server, so publish it for them.
-  LOMIRI_SOCKET="$(wait_for_new_socket "${OUTER_SOCKET}" 60 || true)"
+if [ -n "${LOMIRI_BIN}" ]; then
+  # A shell that cannot reach the outer server throws while creating its graphics
+  # platform and dies within a second or two, which used to leave the desktop with
+  # nothing but the compositor's background - a black screen with every process
+  # "up". Retry instead of accepting that: the failure is a startup race (the
+  # outer server not yet listening) and a second attempt attaches fine.
+  LOMIRI_ATTEMPT=0
+  while [ "${LOMIRI_ATTEMPT}" -lt 3 ]; do
+    LOMIRI_ATTEMPT=$((LOMIRI_ATTEMPT + 1))
+    log "Starting Lomiri shell: ${LOMIRI_BIN} (nested on ${OUTER_DISPLAY}, attempt ${LOMIRI_ATTEMPT})"
+    start_lomiri_shell
+    [ -n "${LOMIRI_SOCKET}" ] && break
+    log "WARNING: the Lomiri shell did not start on attempt ${LOMIRI_ATTEMPT}; last lines of its log:"
+    tail -n 5 "${XDG_RUNTIME_DIR}/lomiri.log" 2>/dev/null | sed 's/^/    /' || true
+    kill "${LOMIRI_PID}" 2>/dev/null || true
+    sleep 2
+  done
+
   if [ -n "${LOMIRI_SOCKET}" ]; then
     export WAYLAND_DISPLAY="$(basename "${LOMIRI_SOCKET}")"
     log "Lomiri is up (${LOMIRI_SOCKET})."
   else
-    log "WARNING: the Lomiri shell did not create its own Wayland socket yet."
+    log "WARNING: the Lomiri shell did not come up after ${LOMIRI_ATTEMPT} attempts; only the compositor's background is on screen."
   fi
   if command -v dbus-update-activation-environment >/dev/null 2>&1; then
     dbus-update-activation-environment --all >/dev/null 2>&1 || true

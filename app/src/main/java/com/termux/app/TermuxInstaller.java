@@ -110,9 +110,21 @@ public final class TermuxInstaller {
         if (FileUtils.directoryFileExists(TERMUX_PREFIX_DIR_PATH, true)) {
             if (TermuxFileUtils.isTermuxPrefixDirectoryEmpty()) {
                 Logger.logInfo(LOG_TAG, "The termux prefix directory \"" + TERMUX_PREFIX_DIR_PATH + "\" exists but is empty or only contains specific unimportant files.");
-            } else {
+            } else if (new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "bash").isFile()) {
+                // The prefix is populated and the core bootstrap is present: nothing to do.
                 whenDone.run();
                 return;
+            } else {
+                // The prefix has files but no core bootstrap (no bin/bash). This happens when
+                // something wrote into the prefix before the bootstrap ran - notably the Lomiri
+                // desktop overlay, which lands a single script in $PREFIX/bin. Treating that as
+                // "already bootstrapped" would leave bash permanently missing (it sits in the
+                // staging directory, never renamed into place) and the desktop unable to start,
+                // because its host entry point is launched through $PREFIX/bin/bash. The bootstrap
+                // is therefore (re)run: it deletes the prefix and staging directory and extracts
+                // the real packages, after which the desktop overlay is reinstalled on top.
+                Logger.logInfo(LOG_TAG, "The termux prefix directory \"" + TERMUX_PREFIX_DIR_PATH
+                    + "\" exists but the core bootstrap (bash) is not installed; running the bootstrap.");
             }
         } else if (FileUtils.fileExists(TERMUX_PREFIX_DIR_PATH, false)) {
             Logger.logInfo(LOG_TAG, "The termux prefix directory \"" + TERMUX_PREFIX_DIR_PATH + "\" does not exist but another file exists at its destination.");
@@ -861,13 +873,25 @@ public final class TermuxInstaller {
                     extractAsset(context, TERMDEB_DESKTOP_ASSETS_DIR + "/host/termdeb-desktop", hostEntry);
                     setExecutable(hostEntry);
 
+                    // Everything below the host entry point is optional in the sense that a
+                    // desktop build need not ship it: the guest session script may already be
+                    // baked into the rootfs, the Mir bridge always is, and the guest /etc overlay
+                    // is only a convenience. Each is therefore installed on its own, so that a
+                    // missing one degrades to a warning. Failing the whole overlay for one absent
+                    // asset used to abort the installation before the marker was written, and the
+                    // desktop then came up with no session at all.
                     File debianRoot = new File(filesDir, "debian-root");
                     if (debianRoot.isDirectory()) {
                         File guestBinDir = new File(debianRoot, "usr/local/bin");
                         guestBinDir.mkdirs();
-                        File session = new File(guestBinDir, "termdeb-desktop-session");
-                        extractAsset(context, TERMDEB_DESKTOP_ASSETS_DIR + "/guest/termdeb-desktop-session", session);
-                        setExecutable(session);
+                        try {
+                            File session = new File(guestBinDir, "termdeb-desktop-session");
+                            extractAsset(context, TERMDEB_DESKTOP_ASSETS_DIR + "/guest/termdeb-desktop-session", session);
+                            setExecutable(session);
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled guest session script (the rootfs' own copy is used): "
+                                + e.getMessage());
+                        }
 
                         // The Mir bridge binary is compiled and installed into the rootfs
                         // at build time (provision-desktop.sh). Extract a bundled copy only
@@ -877,12 +901,16 @@ public final class TermuxInstaller {
                             extractAsset(context, TERMDEB_DESKTOP_ASSETS_DIR + "/guest/termdeb-mir-bridge", bridge);
                             setExecutable(bridge);
                         } catch (Exception e) {
-                            Logger.logWarn(LOG_TAG, "Optional bundled Mir bridge not present: " + e.getMessage());
+                            Logger.logWarn(LOG_TAG, "No bundled Mir bridge (the rootfs' own copy is used): " + e.getMessage());
                         }
 
-                        ensureDir(new File(debianRoot, "etc/termdeb"), 0755);
-                        extractAssetDirectory(context, TERMDEB_DESKTOP_ASSETS_DIR + "/guest/etc",
-                            new File(debianRoot, "etc/termdeb"));
+                        try {
+                            ensureDir(new File(debianRoot, "etc/termdeb"), 0755);
+                            extractAssetDirectory(context, TERMDEB_DESKTOP_ASSETS_DIR + "/guest/etc",
+                                new File(debianRoot, "etc/termdeb"));
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled guest etc overlay: " + e.getMessage());
+                        }
                     } else {
                         Logger.logWarn(LOG_TAG, "Debian rootfs not present; desktop overlay partially installed");
                     }
@@ -918,6 +946,51 @@ public final class TermuxInstaller {
             if (new File(guestBin, guestBinary).exists()) return true;
         }
         return false;
+    }
+
+    /**
+     * True when the host-side Lomiri desktop overlay has been installed from the APK
+     * assets. The overlay lives in {@code $PREFIX/bin/termdeb-desktop} (the host entry
+     * point that enters Debian via proot and starts the guest session).
+     *
+     * <p>Unlike {@link #isDesktopProvisioned} (which checks the guest rootfs), this
+     * checks the host files directory. After an APK upgrade that preserved {@code files/},
+     * the guest rootfs may still be desktop-provisioned while the host overlay is missing
+     * (e.g. because the previous install was a non-desktop build that never ran
+     * {@link #installDesktopRuntime}). In that case the desktop activity must install the
+     * overlay before it can start a session.
+     */
+    public static boolean isDesktopHostOverlayInstalled(Context context) {
+        if (context == null) return false;
+        File hostBinDir = new File(context.getFilesDir(), "usr/bin");
+        return new File(hostBinDir, "termdeb-desktop").isFile();
+    }
+
+    /**
+     * True when the installed host overlay is the one this APK ships.
+     *
+     * <p>The overlay install is what makes a fix to the host entry point reach the device, and an
+     * overlay that is merely *present* cannot be distinguished from an outdated one: after an APK
+     * upgrade that preserved {@code files/}, the script left by the previous build stays in
+     * {@code $PREFIX/bin} and is what the desktop keeps starting. The version recorded when the overlay
+     * was installed is therefore compared with the one bundled in the APK, so that a new build's
+     * overlay is installed over the old one.
+     */
+    public static boolean isDesktopHostOverlayCurrent(Context context) {
+        if (context == null || !isDesktopHostOverlayInstalled(context)) return false;
+        String bundled = getDesktopVersion(context);
+        if (bundled == null || bundled.isEmpty() || "unknown".equals(bundled)) return true;
+        File marker = new File(context.getFilesDir(), "termdeb-desktop.installed");
+        try (java.io.FileInputStream in = new java.io.FileInputStream(marker)) {
+            byte[] data = new byte[(int) marker.length()];
+            int read = in.read(data);
+            String installed = read > 0 ? new String(data, 0, read).trim() : "";
+            return installed.equals(bundled);
+        } catch (Exception e) {
+            // No marker, or it is unreadable: which build installed the overlay is unknown, so it
+            // is installed again from this APK.
+            return false;
+        }
     }
 
     /**
