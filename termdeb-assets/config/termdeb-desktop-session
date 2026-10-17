@@ -46,6 +46,10 @@ wayland_sockets() {
 # pid is given, stop waiting as soon as it exits: a server that died during
 # startup never publishes a socket, and waiting out the whole timeout for it only
 # delays the report (and the retry).
+#
+# The poll interval is short: a compositor that is already up answers on the
+# first or second pass, and the old 0.5 s step was a third of a second of pure
+# waiting on every socket this script waits for.
 wait_for_new_socket() {
   local known="$1" limit="$2" watch_pid="${3:-}" _sock
   for _ in $(seq 1 "${limit}"); do
@@ -58,7 +62,7 @@ wait_for_new_socket() {
     if [ -n "${watch_pid}" ] && ! kill -0 "${watch_pid}" 2>/dev/null; then
       return 1
     fi
-    sleep 0.5
+    sleep 0.1
   done
   return 1
 }
@@ -260,7 +264,14 @@ pkill -f lomiri 2>/dev/null || true
 pkill -f mir_demo_server 2>/dev/null || true
 pkill -f lomiri-system-compositor 2>/dev/null || true
 
-sleep 1
+# Wait for those processes to actually be gone instead of sleeping a flat second.
+# A fresh start has nothing to kill and pays nothing; a rotation needs the old
+# compositor gone before the new one binds the same socket, and that is usually a
+# few tens of milliseconds - the flat second was charged on every single start.
+for _ in $(seq 1 20); do
+  pgrep -f 'termdeb-mir-bridge|mir_demo_server|lomiri-system-compositor' >/dev/null 2>&1 || break
+  sleep 0.05
+done
 
 # A killed compositor leaves its socket (and lock file) behind, and a leftover
 # socket is indistinguishable from a live one to `test -S`. Everything that waits
@@ -335,7 +346,7 @@ for _ in $(seq 1 60); do
     tail -n 20 "${XDG_RUNTIME_DIR}/mir.log" 2>/dev/null || true
     exit 1
   fi
-  sleep 0.5
+  sleep 0.1
 done
 if [ -z "${OUTER_SOCKET}" ]; then
   log "ERROR: Mir did not create a Wayland socket in ${XDG_RUNTIME_DIR}."
