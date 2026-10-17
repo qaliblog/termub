@@ -108,6 +108,17 @@ chmod 700 "${XDG_RUNTIME_DIR}" 2>/dev/null || true
 # and never finishes starting. The Android guest has no login session, so start a
 # bus of our own unless the app already provided one.
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-daemon >/dev/null 2>&1; then
+  # The daemons of a previous session have to go first: they were started inside the
+  # proot that has just been killed, and their socket files in the rootfs are not
+  # buses any more. Two things go wrong without this, both measured:
+  #   * the shell connects to the leftover session socket and then loses it, and
+  #     aborts with "Unable to connect to user bus: No such file or directory";
+  #   * the system-bus connectivity check passes against a daemon that is still
+  #     dying, and every panel indicator fails with "Connection refused" - which
+  #     is the panel losing its clock after the first rotation.
+  pkill -f termdeb-system.conf 2>/dev/null || true
+  pkill -f "dbus-daemon --session --fork --print-address" 2>/dev/null || true
+  rm -f /run/dbus/system_bus_socket /run/dbus/termdeb-system.conf 2>/dev/null || true
   # Same reason as the Wayland sockets below: a socket left by a previous session
   # must not be reused.
   rm -f "${XDG_RUNTIME_DIR}/bus" 2>/dev/null || true
@@ -179,27 +190,62 @@ CONF
 
 if command -v dbus-daemon >/dev/null 2>&1; then
   SYSTEM_BUS_UNIX="/run/dbus/system_bus_socket"
-  # Presence of the socket file proves nothing: the daemon of a previous session
-  # leaves its socket behind, and clients then get
+  # Never reuse the bus of a previous session. Its socket file is in the rootfs and
+  # survives the proot it lived in, and its daemon can still answer a connectivity
+  # check while it is dying - which is how every indicator ended up with
   #   Unable to get system bus: Could not connect: Connection refused
-  # (measured). Only a socket that actually accepts a connection is a running bus.
-  if [ -n "${PYTHON_BIN}" ] && socket_accepts_connections "${SYSTEM_BUS_UNIX}"; then
-    log "System bus already running at ${SYSTEM_BUS_UNIX}"
+  # and the panel lost its clock after the first rotation (each rotation starts a
+  # new session). A fresh bus per session costs nothing.
+  [ -e "${SYSTEM_BUS_UNIX}" ] && rm -f "${SYSTEM_BUS_UNIX}" 2>/dev/null
+  start_system_bus || true
+  # The daemons fork before they listen; the indicators connect the moment they
+  # start, so wait until the socket actually accepts a connection.
+  for _try in $(seq 1 20); do
+    socket_accepts_connections "${SYSTEM_BUS_UNIX}" && break
+    sleep 0.25
+  done
+  if socket_accepts_connections "${SYSTEM_BUS_UNIX}"; then
+    log "System bus is accepting connections"
   else
-    # A leftover socket file would make the new daemon fail to listen at all.
-    [ -e "${SYSTEM_BUS_UNIX}" ] && rm -f "${SYSTEM_BUS_UNIX}" 2>/dev/null
-    start_system_bus || true
+    log "WARNING: the system bus is not answering; the panel's clock indicator will not start"
   fi
 fi
 
 # ---- Desktop geometry -------------------------------------------------------
 # The Android app preallocates the shared framebuffer and publishes the desktop
 # size in its header (width at byte 8, height at byte 12, little-endian).
+#
+# The guest renders at a fixed output size - the Mir output size is fixed when the
+# compositor starts - so the fastest path is to render as small as the desktop stays
+# legible, then let the Android view scale it up to the surface on the cheap (a single
+# ARGB_8888 scratch blit per frame, no per-frame guest rendering cost). The Android host
+# caps the long edge at 800 pixels, which lands at about 400x800 portrait on a phone and
+# 800x400 in landscape: that is roughly a quarter of the pixels of a full surface, and the
+# software compositor and the bridge both pay per pixel on every capture.
+#
+# The host overrides these when it knows the current surface size and orientation
+# (TERMDEB_DESKTOP_WIDTH / TERMDEB_DESKTOP_HEIGHT), so a rotation starts a new session
+# at the matching smaller size instead of carrying the old one. When the host does not
+# pass them (e.g. a manual guest-side run) the session falls back to a sensible default.
 read_u32() {
   od -An -tu4 -j "$1" -N4 "$2" 2>/dev/null | tr -d ' \n'
 }
-WIDTH=1280
-HEIGHT=800
+WIDTH="${TERMDEB_DESKTOP_WIDTH:-}"
+HEIGHT="${TERMDEB_DESKTOP_HEIGHT:-}"
+if [ -z "${WIDTH}" ] || [ -z "${HEIGHT}" ]; then
+  # No (complete) host hint: pick a default that stays legible while keeping the
+  # per-frame pixel count low on the common phone form factor (portrait). A single
+  # value is completed to the same 1:2 shape, so a half-specified override cannot
+  # silently produce a landscape output for a portrait screen.
+  if [ -n "${WIDTH}" ]; then
+    HEIGHT=$((WIDTH * 2))
+  elif [ -n "${HEIGHT}" ]; then
+    WIDTH=$((HEIGHT / 2))
+  else
+    WIDTH=400
+    HEIGHT=800
+  fi
+fi
 if [ -f "${FB_PATH}" ]; then
   _w=$(read_u32 8 "${FB_PATH}")
   _h=$(read_u32 12 "${FB_PATH}")
@@ -213,6 +259,7 @@ pkill -f termdeb-mir-bridge 2>/dev/null || true
 pkill -f lomiri 2>/dev/null || true
 pkill -f mir_demo_server 2>/dev/null || true
 pkill -f lomiri-system-compositor 2>/dev/null || true
+
 sleep 1
 
 # A killed compositor leaves its socket (and lock file) behind, and a leftover
@@ -417,10 +464,24 @@ start_indicator() {
 }
 
 for _indicator in \
-  "/usr/libexec/lomiri-indicator-datetime/lomiri-indicator-datetime-service:date/time"; do
+  "${TERMDEB_DESKTOP_CLOCK_INDICATOR:-/usr/libexec/lomiri-indicator-datetime/lomiri-indicator-datetime-service}:date/time"; do
   start_indicator "${_indicator%%:*}" "${_indicator##*:}"
   break
 done
+
+# The datetime service exits when it cannot reach the system bus at the moment it
+# starts, and the panel then stays empty for the whole session. One more attempt
+# costs a second; the failure mode without it is a desktop with no clock.
+if [ -n "${INDICATOR_PIDS}" ]; then
+  sleep 1
+  _alive=""
+  for _pid in ${INDICATOR_PIDS}; do kill -0 "${_pid}" 2>/dev/null && _alive="${_pid}"; done
+  if [ -z "${_alive}" ] && socket_accepts_connections /run/dbus/system_bus_socket; then
+    log "The clock indicator exited; starting it again now the system bus is up"
+    INDICATOR_PIDS=""
+    start_indicator "/usr/libexec/lomiri-indicator-datetime/lomiri-indicator-datetime-service" "date/time"
+  fi
+fi
 
 # ---- 2d. Desktop application -------------------------------------------------
 #

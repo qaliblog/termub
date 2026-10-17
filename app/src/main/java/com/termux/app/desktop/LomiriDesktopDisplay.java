@@ -91,6 +91,10 @@ public final class LomiriDesktopDisplay {
     public static final int TOUCH_ACTION_MOVE = 1;
     public static final int TOUCH_ACTION_UP = 2;
 
+    /** Linux input (evdev) button codes for pointer clicks, carried in a touch record's code. */
+    public static final int POINTER_BUTTON_LEFT = 0x110;
+    public static final int POINTER_BUTTON_RIGHT = 0x111;
+
     public static final int INPUT_RECORD_SIZE = 24;
 
     private final File mFramebufferFile;
@@ -115,7 +119,15 @@ public final class LomiriDesktopDisplay {
     private ByteBuffer mHeader;
     private ByteBuffer mPixels;
 
+    /**
+     * Two bitmaps alternate as the published frame.
+     *
+     * <p>The view draws the returned bitmap directly (no second full-size copy); alternating
+     * means the bitmap handed to the view is never the one being filled for the next frame, so a
+     * hardware-accelerated draw that uploads it asynchronously still sees complete pixels.
+     */
     private Bitmap mFrame;
+    private Bitmap mFrameBack;
     private int mFrameWidth;
     private int mFrameHeight;
     private int mLastSeq = -1;
@@ -512,16 +524,19 @@ public final class LomiriDesktopDisplay {
 
         if (mFrame == null || mFrameWidth != width || mFrameHeight != height) {
             mFrame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            mFrameBack = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
             mFrameWidth = width;
             mFrameHeight = height;
             Log.i(LOG_TAG, "Frame surface: " + width + "x" + height);
         }
 
+        // Fill the spare bitmap, then publish it: the one the view is drawing stays untouched.
+        Bitmap target = mFrameBack != null ? mFrameBack : mFrame;
         mPixels.clear();
         mPixels.position(HEADER_SIZE);
         mPixels.limit((int) (HEADER_SIZE + frameBytes));
         try {
-            mFrame.copyPixelsFromBuffer(mPixels);
+            target.copyPixelsFromBuffer(mPixels);
         } catch (RuntimeException e) {
             Log.w(LOG_TAG, "copyPixelsFromBuffer failed", e);
             return null;
@@ -535,7 +550,7 @@ public final class LomiriDesktopDisplay {
            While a fresh session is pending, a frame that is entirely black is therefore
            skipped, and the previous session's frame stays on screen until the new desktop has
            actually drawn something. */
-        if (mNewSessionPending && frameLooksBlank(mFrame)) {
+        if (mNewSessionPending && frameLooksBlank(target)) {
             mSkippedBlankFrames++;
             if (mSkippedBlankFrames == 1 || mSkippedBlankFrames == 900) {
                 Log.i(LOG_TAG, "Not presenting an all-black frame from the starting guest "
@@ -544,6 +559,13 @@ public final class LomiriDesktopDisplay {
             return null;
         }
         mNewSessionPending = false;
+
+        // Publish the freshly filled bitmap and keep the previously published one as the next
+        // fill target. The view may still be drawing it, and it is not touched until the frame
+        // after this one, which is long enough for the draw to have completed.
+        Bitmap previous = mFrame;
+        mFrame = target;
+        mFrameBack = previous;
 
         mLastSeq = seq;
         return mFrame;
@@ -560,10 +582,12 @@ public final class LomiriDesktopDisplay {
         int width = frame.getWidth();
         int height = frame.getHeight();
         if (width <= 0 || height <= 0) return true;
-        for (int row = 0; row < 5; row++) {
-            int y = Math.min(height - 1, (int) ((row + 0.5f) * height / 5f));
-            for (int column = 0; column < 5; column++) {
-                int x = Math.min(width - 1, (int) ((column + 0.5f) * width / 5f));
+        // Coarse 3x3 grid: enough to tell a blank frame from one with content, and far
+        // cheaper than the 5x5 grid used before (9 vs 25 getPixel calls per frame).
+        for (int row = 0; row < 3; row++) {
+            int y = Math.min(height - 1, (int) ((row + 0.5f) * height / 3f));
+            for (int column = 0; column < 3; column++) {
+                int x = Math.min(width - 1, (int) ((column + 0.5f) * width / 3f));
                 if ((frame.getPixel(x, y) & 0x00FFFFFF) != 0) return false;
             }
         }
@@ -639,8 +663,19 @@ public final class LomiriDesktopDisplay {
         return mInputOut != null;
     }
 
-    /** Send a touch event; coordinates are in frame pixels. */
+    /** Send a touch event; coordinates are in frame pixels. Clicks with the left button. */
     public void sendTouch(int action, float x, float y) {
+        sendTouch(action, x, y, POINTER_BUTTON_LEFT);
+    }
+
+    /**
+     * Send a touch event using a specific pointer button.
+     *
+     * <p>The button is carried in the record's code field: the guest bridge presses and releases
+     * exactly that evdev button, which is what makes a long press a real right-click instead of a
+     * second left-click. Coordinates are in frame pixels.
+     */
+    public void sendTouch(int action, float x, float y, int button) {
         /* Clamped to the frame that is actually being produced, not to the mapping: the
            mapping covers both orientations of the screen, and a coordinate beyond the
            frame would put the guest's pointer outside its output. */
@@ -650,7 +685,7 @@ public final class LomiriDesktopDisplay {
         if (maxY < 0) maxY = 0;
         int px = Math.max(0, Math.min(maxX, Math.round(x)));
         int py = Math.max(0, Math.min(maxY, Math.round(y)));
-        sendRecord(INPUT_TYPE_TOUCH, action, px, py, 0, 0);
+        sendRecord(INPUT_TYPE_TOUCH, action, px, py, button, 0);
     }
 
     /** Send a key press/release using a Linux input (evdev) key code. */
@@ -720,6 +755,7 @@ public final class LomiriDesktopDisplay {
     /** Unmap and close the shared framebuffer; the input socket is left alone. */
     private synchronized void closeFramebuffer() {
         mFrame = null;
+        mFrameBack = null;
         mFrameWidth = 0;
         mFrameHeight = 0;
         mLastSeq = -1;

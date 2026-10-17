@@ -97,6 +97,27 @@ Two quirks of that nesting are handled explicitly:
 - Input travels over a **local abstract `AF_UNIX` socket** owned by the app.
 - The Android app presents the frames directly on its surface and forwards touch
   and mini-keyboard events back to the compositor.
+- The guest renders at a capped size (long edge at most 800 px: about 400x800
+  portrait, 800x400 landscape) and the view scales it up to the surface, so the
+  software compositor and the bridge only ever touch a fraction of the screen's
+  pixels per frame. The aspect ratio follows the surface, so the desktop still
+  fills the window in both orientations.
+
+### Pointer control
+
+The desktop view has a floating white circle. Dragging it moves it around the
+screen; tapping it opens a two-item menu to its left (`drag`, `touch`) and taps it
+again to close that menu. The selected mode applies to the whole desktop area:
+
+* `touch` — a tap moves the guest pointer to that spot and left-clicks it; holding
+  a spot for 400 ms right-clicks there. This is the default, because a finger on a
+  screen points at things.
+* `drag` — the surface behaves like a laptop touchpad: motion is relative to the
+  previous touch point, and a tap clicks wherever the pointer already is.
+
+A long hold in either mode sends a real right-click: the pointer button travels in
+the touch record's `code` field, so the bridge presses `BTN_RIGHT` instead of
+`BTN_LEFT`.
 
 ### Framebuffer format
 
@@ -146,7 +167,8 @@ u8  action    touch: 0=down,1=move,2=up ; key: 0=press,1=release
 u16 reserved
 i32 x         touch x (frame pixels)
 i32 y         touch y (frame pixels)
-u32 code      key: evdev key code ; text: Unicode code point
+u32 code      key: evdev key code ; text: Unicode code point ;
+              touch: pointer button (0x110 left, 0x111 right; 0 means left)
 u32 modifiers bit0=ctrl, bit1=alt, bit2=shift
 ```
 

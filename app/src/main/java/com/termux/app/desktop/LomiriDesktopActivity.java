@@ -8,9 +8,11 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.graphics.Point;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.Display;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -39,6 +41,7 @@ import org.json.JSONException;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -67,6 +70,35 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     /** Desktop sessions are background Termux sessions; this name deduplicates them. */
     private static final String DESKTOP_SESSION_NAME = "termdeb-desktop";
 
+    /**
+     * Longest edge the guest renders its desktop at. The compositor is software rendered and
+     * every capture copies the whole output into shared memory, so the per-frame cost grows
+     * with the area; 800 keeps the desktop legible (about 400x800 portrait, 800x400 landscape)
+     * while cutting the pixel count several times compared with a full phone surface.
+     */
+    /**
+     * Guest output sizes, in pixels.
+     *
+     * <p>Portrait uses a 600 px tall output (~336x600 here) and landscape a 300 px tall one
+     * (~981x300 here); the width always follows the desktop surface's own aspect ratio so the
+     * frame fills the whole area. A screen-shaped output instead letterboxed it with black bars
+     * left and right, which is exactly what it looked like before.
+     */
+    private static final int DESKTOP_PORTRAIT_HEIGHT = 600;
+    private static final int DESKTOP_LANDSCAPE_HEIGHT = 300;
+
+    /**
+     * How long a surface size has to hold before a session is started (or restarted) for it.
+     * A rotation reports several intermediate sizes as the window animates; starting the guest
+     * at one of those would leave it rendering for a shape the screen no longer has, and a
+     * same-orientation size change is deliberately absorbed by scaling rather than restarted.
+     */
+    private static final long GEOMETRY_SETTLE_MS = 250;
+    private int mSettledWidth;
+    private int mSettledHeight;
+    private long mSettledSince;
+    private boolean mSettleCheckPosted;
+
     private static final float DEFAULT_EXTRA_KEYS_ROW_DP = 37.5f;
 
     private TermuxService mTermuxService;
@@ -90,7 +122,13 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     /** Coalesces the burst of layout/config callbacks a rotation produces into a single check. */
     private final Handler mSurfaceHandler = new Handler(Looper.getMainLooper());
     private final Runnable mSurfaceCheck = this::syncSessionToSurface;
-    private static final long SURFACE_CHECK_DELAY_MS = 300L;
+    /**
+     * How long to wait before re-checking the desktop geometry after a configuration change.
+     * A layout change (the view's OnLayoutChangeListener) checks immediately, so this delay is
+     * only for the case where the configuration change fires before the layout completes - it
+     * coalesces a burst of configuration changes into one check instead of checking many times.
+     */
+    private static final long SURFACE_CHECK_DELAY_MS = 100L;
     /** How often to make sure a desktop session actually exists while one should be running. */
     private static final long SESSION_WATCHDOG_INTERVAL_MS = 5000L;
     private final Runnable mSessionWatchdog = this::checkSessionWatchdog;
@@ -168,7 +206,12 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         int maxHeight = 1200;
         DisplayMetrics metrics = getResources().getDisplayMetrics();
         if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
-            // The guest renders at the device resolution (a reasonable default desktop size).
+            // The framebuffer mapping is sized to fit the largest frame the guest can produce in
+            // either orientation of the screen. The guest renders at a capped size (long edge at
+            // most DESKTOP_MAX_EDGE, about 400x800 portrait and 800x400 landscape) and the Android
+            // view scales it up, so the mapping only needs to cover that area in either
+            // orientation; the max*min device resolution is a safe ceiling and fits with room to
+            // spare.
             maxWidth = Math.max(metrics.widthPixels, metrics.heightPixels);
             maxHeight = Math.min(metrics.widthPixels, metrics.heightPixels);
         }
@@ -188,6 +231,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
         mDesktopSurface = findViewById(R.id.lomiri_desktop_surface);
         mDesktopSurface.setDisplay(mDisplay);
+
         // The guest renders at exactly the size of this view, and a rotation changes it. The
         // configuration callback is delivered *before* the new layout, so reading the view size
         // there used to read the old one (or nothing at all, when the view had not been laid out
@@ -198,7 +242,11 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         mDesktopSurface.addOnLayoutChangeListener((v, left, top, right, bottom,
                                                    oldLeft, oldTop, oldRight, oldBottom) -> {
             if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop)
-                scheduleSurfaceCheck();
+                // The view's size just changed (a rotation, an inset change, ...) and the
+                // layout is already done, so the new size is real. Check immediately rather
+                // than waiting for a timer: the desktop restart is posted to a background
+                // thread, so this stays on the main thread.
+                syncSessionToSurface();
         });
 
         setUpMiniKeyboard();
@@ -302,6 +350,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     }
 
     /** Re-check the desktop geometry soon, coalescing the callbacks a rotation produces. */
+    /** Re-check the desktop geometry soon, coalescing the callbacks a rotation produces. */
     private void scheduleSurfaceCheck() {
         mSurfaceHandler.removeCallbacks(mSurfaceCheck);
         mSurfaceHandler.postDelayed(mSurfaceCheck, SURFACE_CHECK_DELAY_MS);
@@ -347,7 +396,8 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
      * started, with nothing ever coming, until the user opens the terminal and something else kicks
      * the service. This watchdog is what makes the desktop come up on its own, and it is also what
      * makes a dead session recoverable rather than a permanent block.
-     */    private void checkSessionWatchdog() {
+     */
+    private void checkSessionWatchdog() {
         mSessionWatchdogPosted = false;
         if (isFinishing() || mDisplay == null || mTermuxService == null) {
             // A disconnected service (TermuxService stops itself whenever its session list empties,
@@ -393,7 +443,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             if (geo == null) {
                 scheduleSurfaceCheck();
             } else {
-                restartSession(roundUpTo(geo[0], 16), roundUpTo(geo[1], 16));
+                restartSession(roundUpTo(geo[0], 2), roundUpTo(geo[1], 2));
             }
             scheduleSessionWatchdog();
             return;
@@ -413,7 +463,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
                     + "framebuffer); restarting it (attempt " + mUnproductiveRestarts + " of "
                     + MAX_UNPRODUCTIVE_RESTARTS + ")");
                 int[] geo = getDesktopGeometry();
-                if (geo != null) restartSession(roundUpTo(geo[0], 16), roundUpTo(geo[1], 16));
+                if (geo != null) restartSession(roundUpTo(geo[0], 2), roundUpTo(geo[1], 2));
             } else {
                 Log.w(LOG_TAG, "The desktop session is still producing nothing after "
                     + MAX_UNPRODUCTIVE_RESTARTS + " restarts; leaving it alone");
@@ -538,8 +588,9 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             scheduleSurfaceCheck();
             return;
         }
-        int gw = roundUpTo(geo[0], 16);
-        int gh = roundUpTo(geo[1], 16);
+        int gw = roundUpTo(geo[0], 2);
+        int gh = roundUpTo(geo[1], 2);
+        if (!geometrySettled(gw, gh)) return;
 
         TermuxSession session = runningDesktopSession();
         boolean started = mSessionGeometryWidth > 0;
@@ -584,6 +635,28 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             Log.i(LOG_TAG, "Starting the desktop at " + gw + "x" + gh);
             startSession(gw, gh, true);
         }
+    }
+
+    /**
+     * @return whether this surface size has been stable long enough to start a session for it.
+     *         While it has not, a re-check is scheduled and the caller must do nothing.
+     */
+    private boolean geometrySettled(int width, int height) {
+        long now = System.currentTimeMillis();
+        if (width != mSettledWidth || height != mSettledHeight) {
+            mSettledWidth = width;
+            mSettledHeight = height;
+            mSettledSince = now;
+            if (!mSettleCheckPosted) {
+                mSettleCheckPosted = true;
+                mSurfaceHandler.postDelayed(() -> {
+                    mSettleCheckPosted = false;
+                    syncSessionToSurface();
+                }, GEOMETRY_SETTLE_MS);
+            }
+            return false;
+        }
+        return now - mSettledSince >= GEOMETRY_SETTLE_MS;
     }
 
     /**
@@ -676,9 +749,18 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         // on Android: the kernel cannot resolve it, and executing the script itself fails with
         // "exec failed: No such file or directory" (reproduced on the device). Passing the
         // interpreter explicitly cannot fail that way, whatever the shebang is.
+        //
+        // The guest renders at a fixed output size (the Mir output size is fixed when the compositor
+        // starts), so the fastest path is to render as small as the desktop stays legible and let
+        // the Android view scale it up on the cheap. Export the capped, aspect-preserving geometry
+        // into the session (about 400x800 portrait, 800x400 landscape) instead of falling back to
+        // the session script's built-in default.
+        HashMap<String, String> hostEnv = new HashMap<>();
+        hostEnv.put("TERMDEB_DESKTOP_WIDTH", String.valueOf(gw));
+        hostEnv.put("TERMDEB_DESKTOP_HEIGHT", String.valueOf(gh));
         TermuxSession created = mTermuxService.createTermuxSession(interpreter.getAbsolutePath(),
             new String[]{script.getAbsolutePath()}, null,
-            TermuxConstants.TERMUX_HOME_DIR_PATH, false, DESKTOP_SESSION_NAME);
+            TermuxConstants.TERMUX_HOME_DIR_PATH, false, DESKTOP_SESSION_NAME, hostEnv);
         if (created == null) {
             Log.e(LOG_TAG, "The desktop session for " + gw + "x" + gh + " was not created");
             return;
@@ -767,15 +849,39 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         startActivity(intent);
     }
 
-    /** Return the current desktop surface size (the middle area between the top bar and
-        the keyboard), or {@code null} when the surface has not been laid out yet. */
+    /**
+     * The guest output size for the current desktop area.
+     *
+     * <p>The output has the <b>surface's</b> aspect ratio - the area between the top bar and the
+     * mini-keyboard - so the frame fills it edge to edge in both dimensions; a screen-shaped
+     * output letterboxed it. The height is the requested one for the orientation (600 px in
+     * portrait, 300 px in landscape, i.e. the 300x600 / 600x300 pairs with the width adapted to
+     * the area so nothing is cropped or bar-shaped either).
+     *
+     * <p>Measurements whose orientation contradicts the screen are ignored: the surface briefly
+     * reports sizes like 1220x415 while the window is rotating, and a session started from one
+     * of those never corrects itself, because a same-orientation size change is absorbed by
+     * scaling rather than a restart.
+     */
     @Nullable
     private int[] getDesktopGeometry() {
         if (mDesktopSurface == null) return null;
-        int w = mDesktopSurface.getWidth();
-        int h = mDesktopSurface.getHeight();
-        if (w <= 0 || h <= 0) return null;
-        return new int[]{w, h};
+        int surfaceWidth = mDesktopSurface.getWidth();
+        int surfaceHeight = mDesktopSurface.getHeight();
+        if (surfaceWidth <= 0 || surfaceHeight <= 0) return null;
+
+        boolean screenPortrait = getResources().getConfiguration().orientation
+            == Configuration.ORIENTATION_PORTRAIT;
+        if (screenPortrait != (surfaceHeight > surfaceWidth)) return null;
+
+        int targetHeight = screenPortrait ? DESKTOP_PORTRAIT_HEIGHT : DESKTOP_LANDSCAPE_HEIGHT;
+        int gw = Math.round(surfaceWidth * (targetHeight / (float) surfaceHeight));
+        int gh = targetHeight;
+        if (gw < 16) gw = 16;
+        // Even sizes keep the stride and the aspect round; nothing in the pipeline needs 16.
+        gw += gw & 1;
+        gh += gh & 1;
+        return new int[]{gw, gh};
     }
 
     /**
@@ -824,7 +930,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         // Give the kernel a moment to reap them before the new session maps the same files and
         // binds the same sockets.
         try {
-            Thread.sleep(400);
+            Thread.sleep(150);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -846,11 +952,14 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     /**
      * A configuration change (in particular a rotation) only means the desktop may have to be
      * restarted at a new size; the decision itself is made from the actual view size, after the
-     * layout that follows this callback.
+     * layout that follows this callback. A short delay here is only so that a burst of configuration
+     * changes (a rotation on some devices, split-screen drag, ...) coalesces into one check.
      */
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        Log.i(LOG_TAG, "Configuration changed: orientation " + newConfig.orientation
+            + " " + newConfig.screenWidthDp + "x" + newConfig.screenHeightDp + "dp");
         scheduleSurfaceCheck();
     }
 }

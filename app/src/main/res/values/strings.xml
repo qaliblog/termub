@@ -85,7 +85,7 @@
     <string name="action_style_terminal">Style</string>
     <string name="action_toggle_keep_screen_on">Keep screen on</string>
     <string name="action_open_help">Help</string>
-    <string name="action_open_terminal">Terminal</string>
+    <string name="action_open_terminal">terminal</string>
     <string name="desk_session_not_running">Desktop session not running</string>
     <string name="desk_session_unknown">Desktop session unknown</string>
     <string name="desk_session_running">Desktop session running</string>

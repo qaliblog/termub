@@ -96,6 +96,7 @@
 #define KEY_LEFTALT 56
 #define KEY_LEFTSHIFT 42
 #define BTN_LEFT 0x110
+#define BTN_RIGHT 0x111
 
 struct bridge {
     struct wl_display *display;
@@ -287,21 +288,24 @@ static void inject_modifiers(struct bridge *b, uint32_t mods, bool down) {
     }
 }
 
-static void inject_touch(struct bridge *b, int action, int32_t x, int32_t y) {
+static void inject_touch(struct bridge *b, int action, int32_t x, int32_t y, uint32_t button) {
     if (!b->pointer) return;
     uint32_t t = (uint32_t)(now_ms());
+    /* The Android side sends the evdev button to press in the record's code field, so a
+       long press can be a real right-click. Zero means "plain left click". */
+    if (button != BTN_LEFT && button != BTN_RIGHT) button = BTN_LEFT;
     switch (action) {
         case TOUCH_DOWN:
             zwlr_virtual_pointer_v1_motion_absolute(b->pointer, t, (uint32_t)x, (uint32_t)y,
                                                     b->width, b->height);
-            zwlr_virtual_pointer_v1_button(b->pointer, t, BTN_LEFT, 1);
+            zwlr_virtual_pointer_v1_button(b->pointer, t, button, 1);
             break;
         case TOUCH_MOVE:
             zwlr_virtual_pointer_v1_motion_absolute(b->pointer, t, (uint32_t)x, (uint32_t)y,
                                                     b->width, b->height);
             break;
         case TOUCH_UP:
-            zwlr_virtual_pointer_v1_button(b->pointer, t, BTN_LEFT, 0);
+            zwlr_virtual_pointer_v1_button(b->pointer, t, button, 0);
             break;
         default:
             return;
@@ -332,7 +336,7 @@ static void handle_input_record(struct bridge *b, const uint8_t *rec) {
 
     switch (type) {
         case INPUT_TYPE_TOUCH:
-            inject_touch(b, action, x, y);
+            inject_touch(b, action, x, y, code);
             break;
         case INPUT_TYPE_KEY:
             inject_modifiers(b, mods, true);
@@ -601,27 +605,37 @@ static void sc_ready(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32_
     b->frame_ready = true;
     b->frames_written++;
     if (b->frames_written == 1 || (b->frames_written % FRAME_LOG_INTERVAL) == 0) {
-        uint64_t fingerprint = sampled_frame_fingerprint(b);
-        log_msg("frame %u captured (%ux%u, %u sampled pixels, %u non-black)",
-                (unsigned)b->frames_written, b->buf_width, b->buf_height,
-                sampled, nonblack);
-        if (nonblack == 0) {
-            log_msg("WARNING: the published frame is entirely black");
-        } else if (fingerprint == b->last_fingerprint) {
-            /* Same picture as the last report: either a genuinely static screen
-               (idle desktop, a solid wallpaper) or a compositor that stopped
-               drawing while still answering capture requests. */
-            b->frozen_reports++;
-            if (b->frozen_reports % 6 == 0)
-                log_msg("WARNING: the compositor has served an unchanged frame for %u "
-                        "consecutive reports (~%us): the desktop is idle, or the shell "
-                        "is not drawing anything",
-                        (unsigned)b->frozen_reports,
-                        (unsigned)(b->frozen_reports * (FRAME_LOG_INTERVAL / 30u)));
+        /* Once the compositor has been serving the same picture for a while, re-running
+           the full-frame fingerprint every FRAME_LOG_INTERVAL frames adds a full pixel
+           scan for no new information. Stop fingerprinting a frozen screen; the "unchanged
+           for N reports" line has already told the user what they need to know. */
+        if (b->frozen_reports > 0) {
+            log_msg("frame %u captured (%ux%u, %u sampled pixels, %u non-black; unchanged)",
+                    (unsigned)b->frames_written, b->buf_width, b->buf_height,
+                    sampled, nonblack);
         } else {
-            b->frozen_reports = 0;
+            uint64_t fingerprint = sampled_frame_fingerprint(b);
+            log_msg("frame %u captured (%ux%u, %u sampled pixels, %u non-black)",
+                    (unsigned)b->frames_written, b->buf_width, b->buf_height,
+                    sampled, nonblack);
+            if (nonblack == 0) {
+                log_msg("WARNING: the published frame is entirely black");
+            } else if (fingerprint == b->last_fingerprint) {
+                /* Same picture as the last report: either a genuinely static screen
+                   (idle desktop, a solid wallpaper) or a compositor that stopped
+                   drawing while still answering capture requests. */
+                b->frozen_reports++;
+                if (b->frozen_reports % 6 == 0)
+                    log_msg("WARNING: the compositor has served an unchanged frame for %u "
+                            "consecutive reports (~%us): the desktop is idle, or the shell "
+                            "is not drawing anything",
+                            (unsigned)b->frozen_reports,
+                            (unsigned)(b->frozen_reports * (FRAME_LOG_INTERVAL / 30u)));
+            } else {
+                b->frozen_reports = 0;
+            }
+            b->last_fingerprint = fingerprint;
         }
-        b->last_fingerprint = fingerprint;
     }
     sc_finish(b);
 }

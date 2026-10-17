@@ -95,6 +95,8 @@ log "Entering Debian trixie and starting the Lomiri desktop session..."
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   TERMDEB_DESKTOP_FB=/run/termdeb/fb.buf \
   TERMDEB_DESKTOP_INPUT_SOCKET=termdeb-desktop-input \
+  TERMDEB_DESKTOP_WIDTH="${TERMDEB_DESKTOP_WIDTH:-}" \
+  TERMDEB_DESKTOP_HEIGHT="${TERMDEB_DESKTOP_HEIGHT:-}" \
   /usr/local/bin/termdeb-desktop-session
 PROOT_STATUS=$?
 log "The guest desktop session ended (proot exit status ${PROOT_STATUS})."
