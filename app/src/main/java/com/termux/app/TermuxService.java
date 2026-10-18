@@ -101,6 +101,16 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
     /** The wake lock and wifi lock are always acquired and released together. */
     private PowerManager.WakeLock mWakeLock;
+
+    /** Number of outstanding holds on the service from the desktop while it replaces its own
+     * session with another one (the new size after a rotation).
+     *
+     * <p>The session list is legitimately empty for a moment between removing the old session
+     * and registering the replacement. Without a hold, {@link #updateNotification()} stops the
+     * service exactly in that window, and stopping the service kills every session - including
+     * the replacement that is being registered, which then dies the moment it starts and forces
+     * a full rebind. Reproduced on every rotation before this hold existed. */
+    private int mSessionReplacementHolds;
     private WifiManager.WifiLock mWifiLock;
 
     /** If the user has executed the {@link TERMUX_SERVICE#ACTION_STOP_SERVICE} intent. */
@@ -871,9 +881,23 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             TermuxConstants.TERMUX_APP_NOTIFICATION_CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW);
     }
 
+    /** Keep the service alive across an intentional, brief gap with no sessions (the desktop
+     * swapping its session for a replacement). Every call must be paired with a
+     * {@link #releaseSessionReplacementHold()}. */
+    public synchronized void holdSessionReplacement() {
+        mSessionReplacementHolds++;
+    }
+
+    /** Release one {@link #holdSessionReplacement()} and re-check whether the service should now
+     * stop for good (empty list and no hold left). */
+    public synchronized void releaseSessionReplacementHold() {
+        if (mSessionReplacementHolds > 0) mSessionReplacementHolds--;
+        updateNotification();
+    }
+
     /** Update the shown foreground service notification after making any changes that affect it. */
     private synchronized void updateNotification() {
-        if (mWakeLock == null && mShellManager.mTermuxSessions.isEmpty() && mShellManager.mTermuxTasks.isEmpty()) {
+        if (mSessionReplacementHolds == 0 && mWakeLock == null && mShellManager.mTermuxSessions.isEmpty() && mShellManager.mTermuxTasks.isEmpty()) {
             // Exit if we are updating after the user disabled all locks with no sessions or tasks running.
             requestStopService();
         } else {

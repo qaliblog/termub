@@ -41,7 +41,9 @@ import org.json.JSONException;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -93,16 +95,23 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
      * at one of those would leave it rendering for a shape the screen no longer has, and a
      * same-orientation size change is deliberately absorbed by scaling rather than restarted.
      */
-    private static final long GEOMETRY_SETTLE_MS = 250;
+    private static final long GEOMETRY_SETTLE_MS = 150;
     private int mSettledWidth;
     private int mSettledHeight;
     private long mSettledSince;
-    private boolean mSettleCheckPosted;
+    // A settle wake-up is always scheduled from geometrySettled(); it needs no "posted" guard
+    // because an extra wake-up only re-runs the (idempotent) geometry check.
 
     private static final float DEFAULT_EXTRA_KEYS_ROW_DP = 37.5f;
 
     private TermuxService mTermuxService;
     private boolean mSessionRequested;
+    /** The reason syncSessionToSurface() is currently blocked, logged once when it changes. */
+    @Nullable
+    private String mSessionBlockReason;
+    /** The last "desktop geometry not usable" reason logged, so the 100ms re-check does not spam. */
+    @Nullable
+    private String mGeometryDiagReason;
     private boolean mIsInvalidState;
 
     private LomiriDesktopDisplay mDisplay;
@@ -330,6 +339,8 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     @Override
     public void onServiceConnected(ComponentName componentName, IBinder service) {
         mTermuxService = ((TermuxService.LocalBinder) service).service;
+        Log.i(LOG_TAG, "Termux service connected (sessionRequested=" + mSessionRequested
+            + ", runtimeReady=" + mRuntimeReady + ")");
         if (mSessionRequested) {
             // This is a rebind after the service stopped itself (it does that whenever its session
             // list empties, e.g. while the desktop session is being replaced). Bring the desktop
@@ -449,6 +460,27 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             return;
         }
 
+        // Safety net for a rotation whose geometry never reached the restart path (the size
+        // settle, a burst of configuration changes, a view that was resized twice): the
+        // desktop must never keep rendering an output for the other orientation while the
+        // surface is in this one. Checked every watchdog tick, so the worst case is 5s.
+        if (!mRestartInProgress && mSessionGeometryWidth > 0) {
+            int[] watchdogGeo = getDesktopGeometry();
+            if (watchdogGeo != null) {
+                int gw = roundUpTo(watchdogGeo[0], 2);
+                int gh = roundUpTo(watchdogGeo[1], 2);
+                boolean sessionPortrait = mSessionGeometryWidth <= mSessionGeometryHeight;
+                if (sessionPortrait != (gw <= gh)) {
+                    Log.w(LOG_TAG, "The desktop is still rendering " + mSessionGeometryWidth + "x"
+                        + mSessionGeometryHeight + " for a " + gw + "x" + gh
+                        + " surface; restarting it (watchdog)");
+                    restartSession(gw, gh);
+                    scheduleSessionWatchdog();
+                    return;
+                }
+            }
+        }
+
         // A session whose shell is alive can still be going nowhere: a guest that never even
         // attaches its bridge to the framebuffer is not "a desktop that is coming up", it is a
         // failure that would otherwise sit there counting. It is replaced, but only a few times -
@@ -477,11 +509,18 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
      * overlay are all present before launching the guest session.
      */
     private void ensureRuntimeAndStartDesktop() {
+        long runtimeCheckStartedAt = System.currentTimeMillis();
         TermuxInstaller.setupBootstrapIfNeeded(this, () -> {
             if (isFinishing() || mTermuxService == null) return;
 
             File debianRoot = new File(getFilesDir(), "debian-root");
             boolean runtimeInstalled = new File(debianRoot, "etc/os-release").isFile();
+            Log.i(LOG_TAG, "Runtime state check finished after "
+                + (System.currentTimeMillis() - runtimeCheckStartedAt) + "ms: rootfs=" + runtimeInstalled
+                + " provisioned=" + TermuxInstaller.isDesktopProvisioned(debianRoot)
+                + " hostOverlayCurrent=" + TermuxInstaller.isDesktopHostOverlayCurrent(this)
+                + " termDebAssets=" + TermuxInstaller.hasTermDebAssets(this)
+                + " desktopAssets=" + TermuxInstaller.hasDesktopAssets(this));
 
             // The desktop may only start once BOTH the Termux bootstrap and the Debian runtime
             // (rootfs) are in place. The first session's host script enters Debian through proot, so
@@ -494,6 +533,8 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             // so it is the correct place to mark the runtime ready and allow the first start.
             Runnable installDesktop = () -> {
                 mRuntimeReady = true;
+                Log.i(LOG_TAG, "Desktop runtime marked ready after "
+                    + (System.currentTimeMillis() - runtimeCheckStartedAt) + "ms");
                 syncSessionToSurface();
             };
 
@@ -573,14 +614,27 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
      * how the frame is letterboxed, because a restart costs the whole guest come-up.
      */
     private void syncSessionToSurface() {
-        if (isFinishing() || mTermuxService == null || mDisplay == null) return;
-        if (!mRuntimeReady) {
-            // The Termux bootstrap is still installing. Starting a session now would fail (no
-            // interpreter yet) and its overlay install would recreate $PREFIX while the bootstrap
-            // extracts into staging, breaking the bootstrap's final rename. The runtime-ready
-            // callback drives the first start instead.
+        if (isFinishing() || mDisplay == null) return;
+        if (mTermuxService == null || !mRuntimeReady) {
+            // Not yet possible (the service is still connecting, the bootstrap/rootfs check is
+            // still running) - starting a session now would fail (no interpreter yet) and an
+            // overlay install would recreate $PREFIX while the bootstrap extracts into staging.
+            //
+            // This used to be a dead return, which meant a cold process start lost both the
+            // layout trigger and the service-connected trigger: the loading screen sat there until
+            // the next 5s watchdog tick rescued it (measured: view and surface ready at ~0.5s,
+            // session only started 5s later). Re-check on the next 100ms tick instead so the
+            // session starts within a tick of becoming possible.
+            String reason = (mTermuxService == null ? "the Termux service is not connected yet"
+                                                    : "the runtime is not marked ready yet");
+            if (!reason.equals(mSessionBlockReason)) {
+                mSessionBlockReason = reason;
+                Log.i(LOG_TAG, "Cannot start the desktop yet: " + reason + "; re-checking");
+            }
+            scheduleSurfaceCheck();
             return;
         }
+        mSessionBlockReason = null;
 
         int[] geo = getDesktopGeometry();
         if (geo == null) {
@@ -591,6 +645,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         int gw = roundUpTo(geo[0], 2);
         int gh = roundUpTo(geo[1], 2);
         if (!geometrySettled(gw, gh)) return;
+        mGeometryDiagReason = null;
 
         TermuxSession session = runningDesktopSession();
         boolean started = mSessionGeometryWidth > 0;
@@ -637,6 +692,13 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         }
     }
 
+    /** Log a geometry wait once per distinct reason (the check runs every 100ms). */
+    private void logGeometryNotUsable(String reason) {
+        if (reason.equals(mGeometryDiagReason)) return;
+        mGeometryDiagReason = reason;
+        Log.i(LOG_TAG, "Desktop geometry not usable yet: " + reason);
+    }
+
     /**
      * @return whether this surface size has been stable long enough to start a session for it.
      *         While it has not, a re-check is scheduled and the caller must do nothing.
@@ -644,19 +706,26 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     private boolean geometrySettled(int width, int height) {
         long now = System.currentTimeMillis();
         if (width != mSettledWidth || height != mSettledHeight) {
+            Log.i(LOG_TAG, "Desktop geometry candidate " + width + "x" + height
+                + " (was " + mSettledWidth + "x" + mSettledHeight + ")");
             mSettledWidth = width;
             mSettledHeight = height;
             mSettledSince = now;
-            if (!mSettleCheckPosted) {
-                mSettleCheckPosted = true;
-                mSurfaceHandler.postDelayed(() -> {
-                    mSettleCheckPosted = false;
-                    syncSessionToSurface();
-                }, GEOMETRY_SETTLE_MS);
-            }
+            scheduleSettleCheck();
             return false;
         }
-        return now - mSettledSince >= GEOMETRY_SETTLE_MS;
+        if (now - mSettledSince >= GEOMETRY_SETTLE_MS) return true;
+        // Still waiting for the size to hold. Always schedule the wake-up from here: a
+        // single guarded post used to be able to lose its callback (a burst of layout
+        // changes posts once), after which a rotation waited forever for a check that
+        // was never going to run - the desktop stayed at the old orientation.
+        scheduleSettleCheck();
+        return false;
+    }
+
+    /** Run another geometry check once the settle window has passed. Extra posts are harmless. */
+    private void scheduleSettleCheck() {
+        mSurfaceHandler.postDelayed(this::syncSessionToSurface, GEOMETRY_SETTLE_MS);
     }
 
     /**
@@ -673,14 +742,21 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             return;
         }
         mRestartInProgress = true;
+        // Hold the service across the whole swap: the session list is empty between the stop
+        // below and the replacement being registered, and stopping the service in that window
+        // kills the replacement as it starts (seen before as a "session is gone" second start
+        // plus a service rebind on every rotation).
+        TermuxService service = mTermuxService;
+        if (service != null) service.holdSessionReplacement();
         stopDesktopSession();
         Thread thread = new Thread(() -> {
             killGuestProcesses();
             mSurfaceHandler.post(() -> {
                 mRestartInProgress = false;
-                if (isFinishing()) return;
+                boolean finishing = isFinishing();
                 // The guest of the session that is being replaced has already been killed above.
-                startSession(gw, gh, false);
+                if (!finishing) startSession(gw, gh, false);
+                if (service != null) service.releaseSessionReplacementHold();
             });
         }, "termdeb-desktop-restart");
         thread.setDaemon(true);
@@ -739,8 +815,13 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         // one whose shell has already exited), and a session that is still being torn down would
         // then leave the desktop with nothing at all.
         TermuxSession stale = mTermuxService.getTermuxSessionForShellName(DESKTOP_SESSION_NAME);
+        boolean heldForStale = false;
         if (stale != null) {
             Log.w(LOG_TAG, "A desktop session is still registered; stopping it before starting another");
+            // Removing the old session empties the list for a moment; hold the service so it
+            // does not stop itself - and thereby kill this very session - in that window.
+            mTermuxService.holdSessionReplacement();
+            heldForStale = true;
             mTermuxService.removeTermuxSession(stale.getTerminalSession());
         }
 
@@ -763,6 +844,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             TermuxConstants.TERMUX_HOME_DIR_PATH, false, DESKTOP_SESSION_NAME, hostEnv);
         if (created == null) {
             Log.e(LOG_TAG, "The desktop session for " + gw + "x" + gh + " was not created");
+            if (heldForStale) mTermuxService.releaseSessionReplacementHold();
             return;
         }
 
@@ -773,6 +855,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             mTermuxService.removeTermuxSession(created.getTerminalSession());
             mSessionGeometryWidth = 0;
             mSessionGeometryHeight = 0;
+            if (heldForStale) mTermuxService.releaseSessionReplacementHold();
             return;
         }
 
@@ -780,6 +863,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         mSessionGeometryHeight = gh;
         mSessionStartedAtMs = System.currentTimeMillis();
         Log.i(LOG_TAG, "Desktop session started for " + gw + "x" + gh + " (pid " + pid + ")");
+        if (heldForStale) mTermuxService.releaseSessionReplacementHold();
     }
 
     /**
@@ -868,11 +952,22 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         if (mDesktopSurface == null) return null;
         int surfaceWidth = mDesktopSurface.getWidth();
         int surfaceHeight = mDesktopSurface.getHeight();
-        if (surfaceWidth <= 0 || surfaceHeight <= 0) return null;
+        if (surfaceWidth <= 0 || surfaceHeight <= 0) {
+            logGeometryNotUsable("surface " + surfaceWidth + "x" + surfaceHeight + " is not laid out");
+            return null;
+        }
 
         boolean screenPortrait = getResources().getConfiguration().orientation
             == Configuration.ORIENTATION_PORTRAIT;
-        if (screenPortrait != (surfaceHeight > surfaceWidth)) return null;
+        if (screenPortrait != (surfaceHeight > surfaceWidth)) {
+            // The configuration and the view disagree for a moment during a rotation (the
+            // activity is not recreated, so the two are updated by different traversals).
+            // Staying here forever means a rotation that never restarts the desktop, so the
+            // condition is logged (once per distinct value) instead of waiting silently.
+            logGeometryNotUsable("surface " + surfaceWidth + "x" + surfaceHeight + " vs "
+                + (screenPortrait ? "portrait" : "landscape") + " configuration");
+            return null;
+        }
 
         int targetHeight = screenPortrait ? DESKTOP_PORTRAIT_HEIGHT : DESKTOP_LANDSCAPE_HEIGHT;
         int gw = Math.round(surfaceWidth * (targetHeight / (float) surfaceHeight));
@@ -917,35 +1012,78 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
      * pattern's way.
      */
     private void killGuestProcesses() {
+        // Each pattern is written as an ERE where one literal character is bracketed
+        // ([p]root, [l]omiri, ...). Android's pkill matches its own command line, so a
+        // pattern written literally makes pkill SIGKILL itself; the match is still
+        // delivered, but it relies on the signals being sent before the self-signal.
+        // The bracketed form matches the same processes and never matches itself, so
+        // every kill is delivered and the exit status is meaningful (0 = killed, 1 = none).
         String[] patterns = {
-            TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/proot",
-            "termdeb-mir-bridge",
-            "termdeb-desktop-session",
-            "termdeb-desktop",
-            "mir_demo_server",
-            "lomiri",
-            "box64",
+            TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/[p]root",
+            "termdeb-mir-[b]ridge",
+            "termdeb-[d]esktop-session",
+            "termdeb-[d]esktop",
+            "mir_[d]emo_server",
+            "[l]omiri",
+            "[b]ox64",
         };
-        for (String pattern : patterns) runPkill(pattern);
+        // Start every pkill first and only then wait for them. Seven sequential
+        // spawn-and-wait round trips measured ~0.9s charged to every start and every
+        // rotation, and almost all of it was spawn overhead rather than killing.
+        // Each pattern stays its own process (see runPkill): it keeps a pattern that
+        // matches nothing an ordinary no-op on any pkill implementation, without
+        // relying on a particular regex flavour for alternation.
+        List<Process> kills = new ArrayList<>(patterns.length);
+        for (String pattern : patterns) kills.add(spawnPkill(pattern));
+        boolean killedSomething = false;
+        for (int i = 0; i < patterns.length; i++)
+            killedSomething |= waitForPkill(patterns[i], kills.get(i));
+        if (!killedSomething) return; // Nothing to reap: a clean start must not wait at all.
         // Give the kernel a moment to reap them before the new session maps the same files and
         // binds the same sockets.
         try {
-            Thread.sleep(150);
+            Thread.sleep(100);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
     }
 
-    private void runPkill(String pattern) {
+    private Process spawnPkill(String pattern) {
         try {
-            Process process = new ProcessBuilder("/system/bin/pkill", "-SIGKILL", "-f", pattern)
+            return new ProcessBuilder("/system/bin/pkill", "-SIGKILL", "-f", pattern)
                 .redirectErrorStream(true)
                 .start();
+        } catch (Exception e) {
+            Log.w(LOG_TAG, "pkill -f " + pattern + " failed to start", e);
+            return null;
+        }
+    }
+
+    /** @return whether the pattern matched (and therefore killed) at least one process. */
+    private boolean waitForPkill(String pattern, Process process) {
+        if (process == null) return false;
+        try {
             // pkill returns in milliseconds; the bound is only so that a wedged helper cannot hold
             // up a rotation forever.
-            if (!process.waitFor(3, TimeUnit.SECONDS)) process.destroyForcibly();
-        } catch (Exception e) {
-            Log.w(LOG_TAG, "pkill -f " + pattern + " failed", e);
+            if (!process.waitFor(3, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                Log.w(LOG_TAG, "pkill -f " + pattern + " did not finish within 3s");
+                return false;
+            }
+            int code = process.exitValue();
+            // 0 = killed something, 1 = matched nothing (normal on a clean start).
+            // 137/143 are seen when a signal chain reaches the helper itself while leftovers
+            // are being torn down; the target is killed in every observed case, so they count
+            // as a match and are not logged. Any other code is a real failure worth seeing.
+            boolean matched = code == 0 || code == 137 || code == 143;
+            if (!matched && code != 1) {
+                Log.w(LOG_TAG, "pkill -f " + pattern + " exited with " + code);
+            }
+            return matched;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            process.destroyForcibly();
+            return false;
         }
     }
 

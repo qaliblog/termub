@@ -20,7 +20,18 @@ TERMDEB_DESKTOP_DIR="${TERMDEB_APP_DIR}/files/termdeb-desktop"
 PROOT="${TERMDEB_PREFIX}/bin/proot"
 BOX64="${TERMDEB_PREFIX}/bin/box64"
 
-log() { echo "TermDeb desktop: $*"; }
+# Every line is stamped with the seconds elapsed since this script started, so the
+# come-up can be read as a timeline (where the seconds go between "Entering Debian"
+# and the first frame) instead of guessed from unordered timestamps.
+SESSION_T0_NS="$(date +%s%N)"
+log() {
+  local _now _elapsed
+  _now="$(date +%s%N)"
+  case "${_now}" in ""|*[!0-9]*) _now="${SESSION_T0_NS}" ;; esac
+  _elapsed=$(( (_now - SESSION_T0_NS) / 1000000 ))
+  printf 'TermDeb desktop %s (+%d.%03ds): %s\n' "$(date '+%H:%M:%S.%3N')" \
+    "$((_elapsed / 1000))" "$((_elapsed % 1000))" "$*"
+}
 
 # The app starts this script as a Termux terminal session, whose output only ever
 # reaches the on-screen terminal buffer - nothing outside the app can read it, so a
