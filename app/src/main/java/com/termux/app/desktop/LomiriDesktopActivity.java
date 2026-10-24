@@ -1,13 +1,16 @@
 package com.termux.app.desktop;
 
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.graphics.Point;
 import android.util.DisplayMetrics;
 import android.util.Log;
@@ -90,12 +93,75 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     private static final int DESKTOP_LANDSCAPE_HEIGHT = 300;
 
     /**
+     * Ask the compositor to turn its output a quarter turn, and watch for the result.
+     */
+    private void requestRotation(int gw, int gh) {
+        if (mDisplay == null) return;
+        mFastRotationPending = true;
+        mFastRotationStartedAt = SystemClock.elapsedRealtime();
+        mFastRotationTargetWidth = gw;
+        mFastRotationTargetHeight = gh;
+        Log.i(LOG_TAG, "Sending Ctrl-Alt-Right to the compositor to rotate its output to " + gw
+            + "x" + gh);
+        mDisplay.sendKey(true, KEY_ROTATE, MOD_CTRL | MOD_ALT);
+        mDisplay.sendKey(false, KEY_ROTATE, MOD_CTRL | MOD_ALT);
+        scheduleSurfaceCheck();
+    }
+
+    /**
+     * Resolve a rotation that was handed to the compositor: keep it if the guest is now
+     * producing frames of the requested orientation, restart the desktop if it never does.
+     */
+    private void checkFastRotation() {
+        if (!mFastRotationPending || mDisplay == null) return;
+        scheduleSurfaceCheck();
+
+        int frameWidth = mDisplay.getFrameWidth();
+        int frameHeight = mDisplay.getFrameHeight();
+        if (frameWidth > 0 && frameHeight > 0
+                && (frameWidth > frameHeight)
+                    == (mFastRotationTargetWidth > mFastRotationTargetHeight)) {
+            mFastRotationPending = false;
+            mSessionGeometryWidth = frameWidth;
+            mSessionGeometryHeight = frameHeight;
+            mSettledWidth = mFastRotationTargetWidth;
+            mSettledHeight = mFastRotationTargetHeight;
+            rememberGeometry(frameWidth, frameHeight);
+            Log.i(LOG_TAG, "Desktop rotated without restarting the guest (the guest now renders "
+                + frameWidth + "x" + frameHeight + ")");
+            return;
+        }
+
+        long elapsed = SystemClock.elapsedRealtime() - mFastRotationStartedAt;
+        if (elapsed < FAST_ROTATION_TIMEOUT_MS) return;
+
+        mFastRotationPending = false;
+        Log.w(LOG_TAG, "The compositor did not rotate its output within "
+            + FAST_ROTATION_TIMEOUT_MS + "ms; restarting the desktop instead");
+        restartSession(mFastRotationTargetWidth, mFastRotationTargetHeight);
+    }
+
+    /**
+     * The geometry the desktop last actually ran at, remembered across app starts.
+     *
+     * <p>The guest come-up (proot, Mir on llvmpipe, Lomiri) is tens of seconds, so the wait for the
+     * first layout pass before it can start is on the critical path of every cold start. Starting
+     * the remembered geometry as soon as the runtime is ready takes that wait out, and if the
+     * layout then lands in the other orientation the ordinary rotation path replaces the session
+     * anyway. Stored per the user's last desktop orientation, which is what "loads in the state I
+     * left it in" means here.
+     */
+    private static final String DESKTOP_PREFS = "termdeb-desktop";
+    private static final String PREF_GEOMETRY_WIDTH = "geometry_width";
+    private static final String PREF_GEOMETRY_HEIGHT = "geometry_height";
+
+    /**
      * How long a surface size has to hold before a session is started (or restarted) for it.
      * A rotation reports several intermediate sizes as the window animates; starting the guest
      * at one of those would leave it rendering for a shape the screen no longer has, and a
      * same-orientation size change is deliberately absorbed by scaling rather than restarted.
      */
-    private static final long GEOMETRY_SETTLE_MS = 150;
+    private static final long GEOMETRY_SETTLE_MS = 50;
     private int mSettledWidth;
     private int mSettledHeight;
     private long mSettledSince;
@@ -137,9 +203,31 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
      * only for the case where the configuration change fires before the layout completes - it
      * coalesces a burst of configuration changes into one check instead of checking many times.
      */
-    private static final long SURFACE_CHECK_DELAY_MS = 100L;
+    private static final long SURFACE_CHECK_DELAY_MS = 50L;
     /** How often to make sure a desktop session actually exists while one should be running. */
     private static final long SESSION_WATCHDOG_INTERVAL_MS = 5000L;
+
+    /**
+     * Evdev code of the key that turns Mir's output a quarter turn (KEY_RIGHT).
+     *
+     * <p>Mir's demo server rotates its output on Ctrl-Alt-arrow when it is started with
+     * {@code --screen-rotation}. Rotating the output repaints the shell at the new shape in a
+     * few hundred milliseconds, where restarting the guest costs the whole come-up (proot, Mir
+     * on llvmpipe, Lomiri) - measured in tens of seconds. So a rotation is attempted that way
+     * first, and the restart is kept only as the fallback for a compositor that does not
+     * follow it.
+     */
+    private static final int KEY_ROTATE = 106;
+    /** Mir modifier bits the bridge presses around the key (see termdeb-mir-bridge.c). */
+    private static final int MOD_CTRL = 1;
+    private static final int MOD_ALT = 2;
+    /** How long the compositor gets to turn its output before the desktop is restarted. */
+    private static final long FAST_ROTATION_TIMEOUT_MS = 3000L;
+    /** A rotation handed to the compositor whose new shape has not been seen yet. */
+    private boolean mFastRotationPending;
+    private long mFastRotationStartedAt;
+    private int mFastRotationTargetWidth;
+    private int mFastRotationTargetHeight;
     private final Runnable mSessionWatchdog = this::checkSessionWatchdog;
     private boolean mSessionWatchdogPosted;
 
@@ -636,8 +724,27 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         }
         mSessionBlockReason = null;
 
+        // A rotation that was handed to the compositor is resolved before anything else: it may
+        // have changed the frame size, which the surface geometry check below would read as
+        // "another rotation" and answer with a restart.
+        if (mFastRotationPending) {
+            checkFastRotation();
+            return;
+        }
+
         int[] geo = getDesktopGeometry();
         if (geo == null) {
+            // Not laid out yet. Start at the geometry the desktop last ran at (when it is the
+            // orientation the device is in now) instead of waiting for the first layout pass;
+            // see PREF_GEOMETRY_WIDTH. A wrong guess only costs a restart on the next tick.
+            int[] preferred = preferredGeometry();
+            if (preferred != null && !mRestartInProgress && mSessionGeometryWidth == 0
+                    && runningDesktopSession() == null) {
+                Log.i(LOG_TAG, "Starting the desktop at the remembered geometry " + preferred[0]
+                    + "x" + preferred[1] + " before the surface is laid out");
+                startSession(preferred[0], preferred[1], true);
+                return;
+            }
             // Not laid out yet: the layout listener runs the check again when it is.
             scheduleSurfaceCheck();
             return;
@@ -680,12 +787,13 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
         if (started) {
             Log.i(LOG_TAG, "Desktop orientation changed (" + mSessionGeometryWidth + "x"
-                + mSessionGeometryHeight + " -> " + gw + "x" + gh + "); restarting the desktop");
-            // The old session may still be publishing frames, so it is stopped before the new one
-            // is given the framebuffer; the guest's own output size cannot be changed in place.
-            // The frame that is already on screen is kept (and scaled to the new surface) for the
-            // whole come-up, so a rotation never shows a black screen or a strip of desktop.
-            restartSession(gw, gh);
+                + mSessionGeometryHeight + " -> " + gw + "x" + gh
+                + "); rotating the compositor output");
+            // Fast path: the compositor turns its own output, the shell repaints at the new
+            // shape and the guest keeps running. If that does not take, the session is
+            // replaced instead (checkFastRotation). The frame that is already on screen stays
+            // on screen - scaled into the new window - for the whole time either way.
+            requestRotation(gw, gh);
         } else {
             Log.i(LOG_TAG, "Starting the desktop at " + gw + "x" + gh);
             startSession(gw, gh, true);
@@ -742,6 +850,8 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             return;
         }
         mRestartInProgress = true;
+        // Whatever rotation was being attempted, the session it applied to is going away.
+        mFastRotationPending = false;
         // Hold the service across the whole swap: the session list is empty between the stop
         // below and the replacement being registered, and stopping the service in that window
         // kills the replacement as it starts (seen before as a "session is gone" second start
@@ -810,6 +920,8 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
                 + "; the previous desktop stays up");
             return;
         }
+        // The next cold start may begin before the first layout pass has run.
+        rememberGeometry(gw, gh);
 
         // createTermuxSession() refuses to start when a session already holds this shell name (even
         // one whose shell has already exited), and a session that is still being torn down would
@@ -980,6 +1092,34 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     }
 
     /**
+     * The desktop geometry this app last started a session at, or null when there is none for the
+     * orientation the device is in right now.
+     *
+     * @see #PREF_GEOMETRY_WIDTH
+     */
+    @Nullable
+    private int[] preferredGeometry() {
+        SharedPreferences prefs = getSharedPreferences(DESKTOP_PREFS, Context.MODE_PRIVATE);
+        int width = prefs.getInt(PREF_GEOMETRY_WIDTH, 0);
+        int height = prefs.getInt(PREF_GEOMETRY_HEIGHT, 0);
+        if (width <= 0 || height <= 0) return null;
+        boolean screenPortrait = getResources().getConfiguration().orientation
+            == Configuration.ORIENTATION_PORTRAIT;
+        if (screenPortrait != (height > width)) return null;
+        if (!mDisplay.fitsGeometry(width, height)) return null;
+        return new int[]{roundUpTo(width, 2), roundUpTo(height, 2)};
+    }
+
+    /** Remember the geometry a session was started at, so the next start can skip the wait. */
+    private void rememberGeometry(int gw, int gh) {
+        if (gw <= 0 || gh <= 0) return;
+        getSharedPreferences(DESKTOP_PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(PREF_GEOMETRY_WIDTH, gw)
+            .putInt(PREF_GEOMETRY_HEIGHT, gh)
+            .apply();
+    }
+
+    /**
      * Stop the desktop's Termux session (the host shell that owns the guest).
      *
      * <p>The session is removed from the service, which kills its shell: the guest itself is
@@ -1016,23 +1156,16 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         // ([p]root, [l]omiri, ...). Android's pkill matches its own command line, so a
         // pattern written literally makes pkill SIGKILL itself; the match is still
         // delivered, but it relies on the signals being sent before the self-signal.
-        // The bracketed form matches the same processes and never matches itself, so
-        // every kill is delivered and the exit status is meaningful (0 = killed, 1 = none).
+        // The bracketed form matches the same processes and never matches itself.
+        //
+        // Combined into two pkill calls instead of seven: under proot every pkill walks
+        // all of /proc through syscall trapping, and seven separate walks plus the
+        // per-process waitFor measured ~3s on some rotations. Two combined calls cuts
+        // that to two walks.
         String[] patterns = {
-            TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/[p]root",
-            "termdeb-mir-[b]ridge",
-            "termdeb-[d]esktop-session",
-            "termdeb-[d]esktop",
-            "mir_[d]emo_server",
-            "[l]omiri",
-            "[b]ox64",
+            TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/[p]root|termdeb-mir-[b]ridge|termdeb-[d]esktop-session|termdeb-[d]esktop|mir_[d]emo_server",
+            "[l]omiri|[b]ox64",
         };
-        // Start every pkill first and only then wait for them. Seven sequential
-        // spawn-and-wait round trips measured ~0.9s charged to every start and every
-        // rotation, and almost all of it was spawn overhead rather than killing.
-        // Each pattern stays its own process (see runPkill): it keeps a pattern that
-        // matches nothing an ordinary no-op on any pkill implementation, without
-        // relying on a particular regex flavour for alternation.
         List<Process> kills = new ArrayList<>(patterns.length);
         for (String pattern : patterns) kills.add(spawnPkill(pattern));
         boolean killedSomething = false;
@@ -1042,7 +1175,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         // Give the kernel a moment to reap them before the new session maps the same files and
         // binds the same sockets.
         try {
-            Thread.sleep(100);
+            Thread.sleep(50);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

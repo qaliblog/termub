@@ -151,6 +151,35 @@ struct bridge {
 
     uint32_t serial;
 
+    /* Mapping capacity of the framebuffer file (header included). The app allocates it for
+       the largest area the window can take, so an output that swaps its width and height
+       (the compositor's screen rotation) still fits; the bridge only has to stay inside
+       this. */
+    size_t fb_capacity;
+
+    /* How many input records were logged (the first few only). */
+    unsigned logged_events;
+
+    /* Consecutive captures whose pixels were identical to the published frame. A static
+       desktop re-captures the same picture many times a second; republishing it makes the
+       app copy, upload and redraw pixels that are already on screen, and that work competes
+       with the compositor for the CPU it needs to answer the *next* input. */
+    unsigned unchanged_captures;
+
+    /* Set when input was injected: capture immediately instead of waiting for the pacing
+       interval. Without it a pointer move waits up to a full interval (33 ms) before the
+       compositor is even asked for the frame that shows it. */
+    bool force_capture;
+
+    /* When the last *changed* frame was published, for the adaptive capture pacing. */
+    uint64_t last_change_ms;
+
+    /* Timestamp of the last injected pointer/key event. Injected events must carry strictly
+       increasing timestamps: Mir's input pipeline stamps events with them, and two events
+       delivered in the same millisecond (a press and its release, which is exactly what a tap
+       produces) can be collapsed into one, so the click never reaches the client. */
+    uint32_t last_event_time;
+
     /* Target framebuffer */
     int fb_fd;
     uint8_t *fb_map;
@@ -210,7 +239,12 @@ static int setup_framebuffer(struct bridge *b, const char *path, uint32_t width,
             log_msg("ftruncate(%s) failed: %s", path, strerror(errno));
             return -1;
         }
+        /* Re-stat: the file is now exactly `wanted`, and that is the most that can be mapped. */
+        if (fstat(b->fb_fd, &st) == 0) b->fb_capacity = (size_t)st.st_size;
+    } else {
+        b->fb_capacity = (size_t)st.st_size;
     }
+    if (b->fb_capacity < wanted) b->fb_capacity = wanted;
     b->fb_size = wanted;
     b->fb_map = mmap(NULL, wanted, PROT_READ | PROT_WRITE, MAP_SHARED, b->fb_fd, 0);
     if (b->fb_map == MAP_FAILED) {
@@ -270,10 +304,22 @@ static int connect_input_socket(struct bridge *b, const char *name) {
 
 /* ------------------------------------------------------------------ virtual input */
 
+/* A strictly increasing event timestamp (milliseconds).
+   See struct bridge::last_event_time for why it must not repeat. */
+static uint32_t next_event_time(struct bridge *b) {
+    uint32_t t = (uint32_t)now_ms();
+    if (b->last_event_time && t <= b->last_event_time) t = b->last_event_time + 1;
+    b->last_event_time = t;
+    return t;
+}
+
+/* The protocol calls below only queue requests; the caller flushes once per batch of input
+   records. A flush per injected event is a syscall per touch sample, and under proot every
+   syscall is trapped, which is what made pointer movement lag behind the finger. */
 static void inject_key(struct bridge *b, uint32_t code, uint32_t state) {
     if (!b->keyboard) return;
     zwp_virtual_keyboard_v1_key(b->keyboard, b->serial, code, state);
-    wl_display_flush(b->display);
+    b->force_capture = true;
 }
 
 static void inject_modifiers(struct bridge *b, uint32_t mods, bool down) {
@@ -289,29 +335,56 @@ static void inject_modifiers(struct bridge *b, uint32_t mods, bool down) {
 }
 
 static void inject_touch(struct bridge *b, int action, int32_t x, int32_t y, uint32_t button) {
-    if (!b->pointer) return;
-    uint32_t t = (uint32_t)(now_ms());
+    /* Say so once instead of dropping input silently: "clicks do not work at all" and
+       "the compositor has no virtual pointer" are the same symptom from the app side. */
+    if (!b->pointer) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            log_msg("WARNING: touch input received but this compositor offers no virtual pointer "
+                    "(zwlr_virtual_pointer_manager_v1); input is dropped");
+        }
+        return;
+    }
+    if (!b->width || !b->height) return;
+    /* The first few events, so a session that receives input but shows no reaction can be
+       told apart from one that never received any. */
+    if (b->logged_events < 5) {
+        b->logged_events++;
+        log_msg("input: action %d at %d,%d (button 0x%x, output %ux%u)", action, x, y, button,
+                b->width, b->height);
+    }
+    /* Ask for the resulting frame right away (see struct bridge::force_capture). */
+    b->force_capture = true;
     /* The Android side sends the evdev button to press in the record's code field, so a
        long press can be a real right-click. Zero means "plain left click". */
     if (button != BTN_LEFT && button != BTN_RIGHT) button = BTN_LEFT;
     switch (action) {
         case TOUCH_DOWN:
-            zwlr_virtual_pointer_v1_motion_absolute(b->pointer, t, (uint32_t)x, (uint32_t)y,
-                                                    b->width, b->height);
-            zwlr_virtual_pointer_v1_button(b->pointer, t, button, 1);
+            /* A separate motion event before the press: a press at a position the compositor
+               has not been told about yet is delivered to whatever was under the old position
+               (a click on the previous window), which reads as "clicks do not work". */
+            zwlr_virtual_pointer_v1_motion_absolute(b->pointer, next_event_time(b),
+                                                    (uint32_t)x, (uint32_t)y, b->width, b->height);
+            zwlr_virtual_pointer_v1_frame(b->pointer);
+            zwlr_virtual_pointer_v1_button(b->pointer, next_event_time(b), button, 1);
             break;
         case TOUCH_MOVE:
-            zwlr_virtual_pointer_v1_motion_absolute(b->pointer, t, (uint32_t)x, (uint32_t)y,
-                                                    b->width, b->height);
+            zwlr_virtual_pointer_v1_motion_absolute(b->pointer, next_event_time(b),
+                                                    (uint32_t)x, (uint32_t)y, b->width, b->height);
             break;
         case TOUCH_UP:
-            zwlr_virtual_pointer_v1_button(b->pointer, t, button, 0);
+            zwlr_virtual_pointer_v1_button(b->pointer, next_event_time(b), button, 0);
             break;
         default:
             return;
     }
     zwlr_virtual_pointer_v1_frame(b->pointer);
-    wl_display_flush(b->display);
+    /* Flush here as well as at the end of the batch: an event that never leaves this
+       process is indistinguishable from a compositor that ignores it, and the return
+       value is the only place that difference is visible. */
+    if (wl_display_flush(b->display) < 0 && errno != EAGAIN)
+        log_msg("input: flushing the injected event failed: %s", strerror(errno));
 }
 
 static void inject_text(struct bridge *b, uint32_t codepoint) {
@@ -414,32 +487,53 @@ static void create_shm_buffer(struct bridge *b, uint32_t width, uint32_t height,
     b->have_buffer = true;
 }
 
-static void copy_frame_to_fb(struct bridge *b) {
-    if (!b->have_buffer || !b->fb_map) return;
+/* Copy the captured frame into the shared framebuffer.
+
+   @return true when the pixels differ from what is already published.
+
+   The channel swizzle and the change detection are done one 32-bit pixel at a time: the
+   byte-at-a-time version did four loads and four stores per pixel, and the desktop is
+   re-captured at up to 60 fps, so the conversion alone was a measurable share of the CPU
+   the software compositor needs. A pixel that is unchanged is also not written again (the
+   write would dirty the shared page for no reason), and the comparison it needs anyway is
+   what lets the caller skip publishing a frame nobody can see a difference in. */
+static bool copy_frame_to_fb(struct bridge *b) {
+    if (!b->have_buffer || !b->fb_map) return false;
 
     uint8_t *src = (uint8_t *)b->shm_data;
     uint8_t *dst = b->fb_map + FB_HEADER_SIZE;
     uint32_t copy_w = b->buf_width < b->width ? b->buf_width : b->width;
     uint32_t copy_h = b->buf_height < b->height ? b->buf_height : b->height;
     uint32_t dst_stride = b->width * 4;
+    bool changed = false;
 
     for (uint32_t row = 0; row < copy_h; row++) {
         /* Mir always reports ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT and writes
            the capture bottom-up, so the rows have to be flipped back. */
         uint32_t src_row = b->y_invert ? (b->buf_height - 1u - row) : row;
-        const uint8_t *s = src + (size_t)src_row * b->buf_stride;
-        uint8_t *d = dst + (size_t)row * dst_stride;
+        const uint8_t *s8 = src + (size_t)src_row * b->buf_stride;
+        uint8_t *d8 = dst + (size_t)row * dst_stride;
+        /* Both strides are multiples of four (width * 4), and the framebuffer's pixel area
+           starts after a 32-byte header, so these rows are 4-byte aligned. */
+        const uint32_t *s = (const uint32_t *)(const void *)s8;
+        uint32_t *d = (uint32_t *)(void *)d8;
 
         for (uint32_t col = 0; col < copy_w; col++) {
             /* wl_shm ARGB8888 is B,G,R,A in memory; Bitmap.Config.ARGB_8888 (and
                copyPixelsFromBuffer) wants R,G,B,A. Alpha is forced opaque because
                this is composited display content presented on an opaque surface. */
-            d[col * 4 + 0] = s[col * 4 + 2];
-            d[col * 4 + 1] = s[col * 4 + 1];
-            d[col * 4 + 2] = s[col * 4 + 0];
-            d[col * 4 + 3] = 0xFF;
+            uint32_t p = s[col];
+            uint32_t v = 0xFF000000u
+                | (p & 0x0000FF00u)
+                | ((p & 0x00FF0000u) >> 16)
+                | ((p & 0x000000FFu) << 16);
+            if (d[col] != v) {
+                d[col] = v;
+                changed = true;
+            }
         }
     }
+    if (!changed) return false;
 
     b->seq++;
     /* Publish the pixels before the sequence number: the Android side treats a
@@ -449,6 +543,7 @@ static void copy_frame_to_fb(struct bridge *b) {
     fb_write_u32(24, b->seq);
     fb_set_flag(FB_FLAG_STALLED, false);
     if (b->stalls) b->stalls = 0;
+    return true;
 }
 
 /* Sampled "is there anything on screen" check, used only for the progress log
@@ -551,6 +646,35 @@ static void sc_buffer(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32
     struct bridge *b = data;
     b->frame = frame;
     b->copy_sent = false;
+
+    /* The compositor can change the size of its output while the bridge stays attached:
+       Mir's screen-rotation shortcut (Ctrl-Alt-arrow, enabled with --screen-rotation) swaps
+       the logical width and height of the display. The app sizes its view from the geometry
+       in the shared header, so following the new size here is what makes a rotation a repaint
+       of the same session instead of a restart of the whole guest. Without it the app keeps
+       reading the new, wider rows with the old row length - a sheared desktop.
+
+       Only sizes that fit the mapping the app allocated are adopted; anything else is a
+       compositor bug (or a surface bigger than the window) and keeps the previous geometry. */
+    if (width > 0 && height > 0 && (width != b->width || height != b->height)) {
+        size_t needed = FB_HEADER_SIZE + (size_t)width * height * 4;
+        if (needed <= b->fb_capacity) {
+            log_msg("output resized %ux%u -> %ux%u; following it", b->width, b->height, width,
+                    height);
+            b->width = width;
+            b->height = height;
+            b->seq = 0;
+            fb_write_u32(8, width);
+            fb_write_u32(12, height);
+            fb_write_u32(16, width * 4);
+            /* Publish no frame for the new geometry until one has been copied into it. */
+            fb_write_u32(24, 0);
+        } else {
+            log_msg("ignoring an output size of %ux%u: it needs %zu bytes but only %zu are "
+                    "mapped", width, height, needed, b->fb_capacity);
+        }
+    }
+
     create_shm_buffer(b, width, height, stride, format);
     if (b->sc_version < 3) sc_send_copy(b);
 }
@@ -600,7 +724,18 @@ static void sc_ready(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32_
         log_msg("WARNING: the compositor has served %u black frames in a row; the desktop "
                 "is blank", b->consecutive_black);
 
-    copy_frame_to_fb(b);
+    if (!copy_frame_to_fb(b)) {
+        /* The compositor answered, but the picture is exactly the one already published:
+           a static desktop, or a capture requested between two changes. Publishing it
+           again would only make the app copy and upload the same pixels, so the app would
+           burn CPU presenting a frame, and the guest CPU is what draws the next one. */
+        if (b->unchanged_captures++ == 0)
+            log_msg("the compositor served an unchanged frame; not publishing it again");
+        sc_finish(b);
+        return;
+    }
+    b->unchanged_captures = 0;
+    b->last_change_ms = now_ms();
     if (!black) b->content_published = true;
     b->frame_ready = true;
     b->frames_written++;
@@ -799,6 +934,13 @@ static int connect_display(struct bridge *b) {
     if (b->vp_manager && b->seat) {
         b->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(b->vp_manager, b->seat);
     }
+    if (!b->pointer)
+        log_msg("WARNING: no virtual pointer (pointer manager %s, seat %s): the desktop will "
+                "not receive any touch input",
+                b->vp_manager ? "present" : "missing", b->seat ? "present" : "missing");
+    else
+        log_msg("virtual pointer created on the seat");
+    if (!b->keyboard) log_msg("WARNING: no virtual keyboard: key injection unavailable");
     return 0;
 }
 
@@ -872,8 +1014,17 @@ int main(int argc, char **argv) {
 
     log_msg("bridge running: %ux%u -> %s", width, height, fb_path);
 
-    /* Frame pacing: capture at most ~30 fps to bound CPU on software rendering. */
-    const uint64_t frame_interval_ms = 33;
+    /* Frame pacing.
+
+       A capture makes the software compositor render and read back the whole output, so this
+       interval is also a CPU budget. While the screen is changing it is 16 ms (60 fps, the
+       rate a moving pointer needs to look attached to the finger); once the desktop has been
+       static for a moment the capture cost is pure waste and it backs off. Input bypasses the
+       interval entirely (struct bridge::force_capture), which is what keeps a pointer move
+       from waiting for the next tick. */
+    const uint64_t ACTIVE_CAPTURE_MS = 16;
+    const uint64_t SETTLING_CAPTURE_MS = 33;
+    const uint64_t IDLE_CAPTURE_MS = 66;
     uint64_t last_capture = 0;
 
     while (true) {
@@ -960,12 +1111,31 @@ int main(int argc, char **argv) {
                     b.input_fd = -1;
                     break;
                 }
-                for (ssize_t off = 0; off + (ssize_t)INPUT_RECORD_SIZE <= n; off += INPUT_RECORD_SIZE)
+                for (ssize_t off = 0; off + (ssize_t)INPUT_RECORD_SIZE <= n; off += INPUT_RECORD_SIZE) {
+                    /* Only the newest of a run of pointer moves matters: the compositor draws
+                       one cursor position per dispatch, so replaying every sample costs a
+                       trapped syscall each (under proot) and makes the pointer trail the
+                       finger instead of following it. Anything that is not a move (a press,
+                       a release, a key) ends the run and is always delivered. */
+                    if (buf[off] == INPUT_TYPE_TOUCH && buf[off + 1] == TOUCH_MOVE &&
+                        off + 2 * (ssize_t)INPUT_RECORD_SIZE <= n &&
+                        buf[off + INPUT_RECORD_SIZE] == INPUT_TYPE_TOUCH &&
+                        buf[off + INPUT_RECORD_SIZE + 1] == TOUCH_MOVE)
+                        continue;
                     handle_input_record(&b, buf + off);
+                }
             }
+            /* One flush for the whole batch: see inject_key. */
+            wl_display_flush(b.display);
         }
 
-        if (!b.capture_pending && now - last_capture >= frame_interval_ms) {
+        /* Capture pacing: fast while frames are changing, slower once the desktop has
+           settled, and immediately after input (see force_capture). */
+        uint64_t quiet_ms = b.last_change_ms ? now - b.last_change_ms : UINT64_MAX;
+        uint64_t capture_interval = quiet_ms < 500 ? ACTIVE_CAPTURE_MS
+            : (quiet_ms < 4000 ? SETTLING_CAPTURE_MS : IDLE_CAPTURE_MS);
+        if (!b.capture_pending && (b.force_capture || now - last_capture >= capture_interval)) {
+            b.force_capture = false;
             if (b.serial < UINT32_MAX) b.serial++;
             request_capture(&b);
             last_capture = now;

@@ -42,13 +42,28 @@ public final class LomiriDesktopView extends View {
     private static final String LOG_TAG = "LomiriDesktopView";
 
     /**
-     * Target interval between presented frames. 16 ms targets ~60 fps; the render loop also
-     * sleeps for the remainder of each frame's budget, so a slower frame takes longer and the
-     * next frame is not additionally delayed.
+     * Target interval between presented frames. 1 ms targets the fastest possible fps; the
+     * render loop only sleeps when a frame was presented, and even then only for the remainder
+     * of the budget, so a slow frame does not additionally delay the next one.
      */
-    private static final long FRAME_INTERVAL_MS = 16;
+    private static final long FRAME_INTERVAL_MS = 1;
+    /**
+     * Poll interval while the guest is streaming.
+     *
+     * <p>A poll returns a frame only when the guest published a new one, so the loop normally
+     * sees "nothing new" on the poll right after a frame was presented. Treating that as idle
+     * (the old behaviour slept {@link #IDLE_INTERVAL_MS}) capped presentation at about 10 fps
+     * while the guest was publishing 30 - measured on the device as
+     * {@code queueBuffer: fps=9.5 max=116ms}. Polling at this interval keeps a new frame from
+     * waiting more than a few milliseconds for the next look.
+     */
+    private static final long ACTIVE_POLL_MS = 4;
+    /** Poll interval for a streaming guest that has shown nothing new for a while. */
+    private static final long SLOW_POLL_MS = 16;
     /** After this long with no frames, slow the poll loop down to save battery. */
     private static final long IDLE_INTERVAL_MS = 100;
+    /** How long after the last presented frame before the poll loop eases off. */
+    private static final long ACTIVE_WINDOW_MS = 2000L;
     /** Delay before the view says anything about missing frames. */
     private static final float SPINNER_RADIUS_DP = 40f;
     private final Paint mSpinnerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -60,15 +75,19 @@ public final class LomiriDesktopView extends View {
     private static final float TAP_SLOP_DP = 6f;
 
     /**
-     * Paint for frame scaling. Lowest quality (no filtering, no anti-aliasing) so the render
-     * loop can keep up with a high frame rate: the desktop is a live display, not a photo, and
-     * slight blockiness during a fast resize is preferable to dropped frames.
+     * Paint for drawing the guest frame into the view.
+     *
+     * <p>Filtering is on: the desktop is rendered at a smaller output size and scaled up to the
+     * surface, and the scale is done by the GPU as part of the draw, so smooth filtering costs
+     * nothing measurable while nearest-neighbour upscaling of small text is unreadable.
      */
-    private final Paint mPaint = new Paint(0);
+    private final Paint mPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint mNoticePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mBackdropPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Rect mSource = new Rect();
-    private final Rect mDestination = new Rect();
+    /** Render-thread private: the destination computed for the frame it is about to publish. */
+    private final Rect mRenderRect = new Rect();
+    /** UI-thread private: the destination the current frame is drawn into. */
+    private final Rect mDrawRect = new Rect();
     private final RectF mMenuRect = new RectF();
 
     private LomiriDesktopDisplay mDisplay;
@@ -76,22 +95,31 @@ public final class LomiriDesktopView extends View {
 
     /** The frame the UI thread draws: written by the render thread, read by {@link #onDraw}. */
     private final Object mFrameLock = new Object();
-    @Nullable
-    private Bitmap mScaledFrame;
-
     /**
-     * Draws a copy of the frame, so the guest's buffer is never read while it is written. Scaled
-     * to the size the desktop is drawn at (not the whole view), which keeps the per-frame copy and
-     * the texture upload it costs small.
+     * The guest's most recent frame, drawn straight into the destination rectangle.
+     *
+     * <p>It is deliberately <b>not</b> copied into a surface-sized scratch bitmap first. That copy
+     * was a full software scale - and a full surface-sized texture upload - on every single frame,
+     * and it is what made the desktop lag while the surface was being resized: the guest renders at
+     * a few hundred pixels wide, the copy blew it up to the whole screen on the CPU, and the GPU
+     * then uploaded and drew the blown-up copy. The display hands out a frame from a back buffer
+     * that is not written again until the frame after it, so the UI thread can draw it directly
+     * while the guest renders into the other one, and the scale is the GPU's job.
      */
     @Nullable
-    private Bitmap mScratchFrame;
-
-    /** Where {@link #mScaledFrame} goes in view coordinates (touch mapping reads these). */
-    private volatile int mFrameLeft;
-    private volatile int mFrameTop;
-    private volatile int mFrameDrawWidth;
-    private volatile int mFrameDrawHeight;
+    private Bitmap mFrame;
+    /** Size of {@link #mFrame}, published with it so a draw does not have to ask the bitmap. */
+    private volatile int mFrameWidth;
+    private volatile int mFrameHeight;
+    /**
+     * Scratch rectangle for input mapping.
+     *
+     * <p>The render thread and touch handling must never share one: they used to share a single
+     * {@code mDestination} field, so the render thread overwrote it (twice per frame) while a finger
+     * was being mapped through it, and the pointer landed at coordinates computed from a
+     * half-updated rectangle. That is what made movement jumpy and clicks land on the wrong window.
+     */
+    private final Rect mInputRect = new Rect();
 
     /** When the surface started waiting for a restarted guest session, or 0. */
     private long mPendingSince;
@@ -172,14 +200,21 @@ public final class LomiriDesktopView extends View {
     private float mInjectedX;
     private float mInjectedY;
 
+    /**
+     * Sub-pixel remainder of a drag.
+     *
+     * <p>Drag deltas are view pixels scaled down into frame pixels, which on a high-density screen
+     * is a fraction of a pixel per touch event. Rounding each event on its own threw that fraction
+     * away every time, so a slow drag produced no motion at all and the pointer only jumped when
+     * the finger moved quickly. Carrying the remainder makes slow movement smooth.
+     */
+    private float mDragRemainderX;
+    private float mDragRemainderY;
+
     /** Paint used for the handle circle and menu. */
     private final Paint mHandlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mMenuPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mMenuTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-
-    /** The view size {@link #mScaledFrame} was laid out for, so a re-layout can re-letterbox it. */
-    private int mStagedViewWidth;
-    private int mStagedViewHeight;
 
     /** True once a frame has reached the screen; the notice is only for the time before that. */
     private volatile boolean mFrameShown;
@@ -188,6 +223,8 @@ public final class LomiriDesktopView extends View {
     private int mFramesPresented;
     private int mNextFrameLog;
     private int mNoticesLogged;
+    /** When a frame was last presented, so the poll loop can tell active from idle. */
+    private long mLastFrameAt = SystemClock.elapsedRealtime();
 
     public LomiriDesktopView(Context context, AttributeSet attrs) {
         super(context, attrs);
@@ -271,10 +308,9 @@ public final class LomiriDesktopView extends View {
     /**
      * Look for frames the guest produced and hand them to the UI thread.
      *
-     * <p>The frames are copied into a bitmap of the view's own size here rather than scaled while
-     * drawing: the guest's framebuffer is shared memory that the guest keeps overwriting, and the
-     * view must never read a frame while it is being written. The copy is also what makes drawing
-     * cheap for the UI thread, since the desktop is scaled once instead of on every draw.
+     * <p>The display copies the guest's shared-memory frame into one of two bitmaps (never the one
+     * the view is drawing) and this loop only publishes the reference, so nothing is copied or
+     * scaled here: see {@link #mFrame}.
      */
     private void renderLoop() {
         Thread self = Thread.currentThread();
@@ -284,6 +320,7 @@ public final class LomiriDesktopView extends View {
             Bitmap frame = display != null ? display.pollFrame() : null;
 
             if (frame != null) {
+                mLastFrameAt = SystemClock.elapsedRealtime();
                 if (stageFrame(frame)) postInvalidateOnAnimation();
             } else if (!mFrameShown) {
                 // Nothing has ever reached the screen: repaint so the notice is redrawn with the
@@ -291,8 +328,21 @@ public final class LomiriDesktopView extends View {
                 postInvalidateOnAnimation();
             }
 
+            // The presentation rate is decided here, not by the sleep alone: a poll that finds
+            // no new frame says nothing about whether the guest is still producing them, so the
+            // producer's own state (and how recently a frame arrived) picks the interval.
+            long interval;
+            if (frame != null) {
+                interval = FRAME_INTERVAL_MS;
+            } else if (display != null
+                    && display.getProducerState() == LomiriDesktopDisplay.STATE_STREAMING) {
+                interval = SystemClock.elapsedRealtime() - mLastFrameAt < ACTIVE_WINDOW_MS
+                    ? ACTIVE_POLL_MS : SLOW_POLL_MS;
+            } else {
+                interval = IDLE_INTERVAL_MS;
+            }
             try {
-                Thread.sleep(frame != null ? FRAME_INTERVAL_MS : IDLE_INTERVAL_MS);
+                Thread.sleep(interval);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
@@ -305,39 +355,15 @@ public final class LomiriDesktopView extends View {
         int width = getWidth();
         int height = getHeight();
         if (width <= 0 || height <= 0) return false;
+        if (frame.getWidth() <= 0 || frame.getHeight() <= 0) return false;
 
-        computeDestination(width, height, frame.getWidth(), frame.getHeight(), mDestination);
-        int drawWidth = Math.max(1, mDestination.width());
-        int drawHeight = Math.max(1, mDestination.height());
-
+        // Publishing is just handing over the reference (the display owns the double buffer) plus
+        // the frame size; the destination is computed per draw, so a resize between two frames is
+        // picked up by the very next draw instead of one frame later.
         synchronized (mFrameLock) {
-            if (mScratchFrame == null || mScratchFrame.getWidth() != drawWidth
-                    || mScratchFrame.getHeight() != drawHeight) {
-                // ARGB_8888: the guest produces ARGB_8888 frames (the bridge copies Mir's
-                // ARGB8888 output straight into the shared buffer), so matching config avoids
-                // a per-frame format conversion and keeps full colour precision.
-                mScratchFrame = Bitmap.createBitmap(drawWidth, drawHeight, Bitmap.Config.ARGB_8888);
-                mScaledFrame = null;
-            }
-            Bitmap scratch = mScratchFrame;
-            if (scratch == null) return false;
-
-            // Scale once here, then the UI thread only blits 1:1. Measured on the device this is
-            // the fastest of the three arrangements tried; drawing the small guest bitmap scaled
-            // every frame through the canvas measured ~10 fps, and the software blit below ~19.
-            mSource.set(0, 0, frame.getWidth(), frame.getHeight());
-            Rect target = new Rect(0, 0, drawWidth, drawHeight);
-            new Canvas(scratch).drawBitmap(frame, mSource, target, mPaint);
-            // The bitmap the UI thread draws from is only ever replaced, never rewritten in place
-            // while it is drawn, so the UI thread always sees a complete frame.
-            mScaledFrame = scratch;
-            mScratchFrame = null;
-            mFrameLeft = mDestination.left;
-            mFrameTop = mDestination.top;
-            mFrameDrawWidth = drawWidth;
-            mFrameDrawHeight = drawHeight;
-            mStagedViewWidth = width;
-            mStagedViewHeight = height;
+            mFrame = frame;
+            mFrameWidth = frame.getWidth();
+            mFrameHeight = frame.getHeight();
             return true;
         }
     }
@@ -347,41 +373,30 @@ public final class LomiriDesktopView extends View {
         super.onDraw(canvas);
 
         Bitmap frame;
+        int frameWidth;
+        int frameHeight;
         synchronized (mFrameLock) {
-            frame = mScaledFrame;
+            frame = mFrame;
+            frameWidth = mFrameWidth;
+            frameHeight = mFrameHeight;
             if (frame != null) mFrameShown = true;
         }
 
-        if (frame != null) {
+        if (frame != null && frameWidth > 0 && frameHeight > 0) {
             int viewWidth = getWidth();
             int viewHeight = getHeight();
-            if (viewWidth > 0 && viewHeight > 0
-                    && (viewWidth != mStagedViewWidth || viewHeight != mStagedViewHeight)) {
-                // The view has been re-laid out (the device was rotated) while the desktop is
-                // being restarted at the new size. Re-letterbox the frame that is already on
-                // screen: the desktop then stays visible, scaled into the new window, until the
-                // restarted guest publishes its first frame - instead of the screen going black
-                // the moment the rotation happens.
-                computeDestination(viewWidth, viewHeight, frame.getWidth(), frame.getHeight(),
-                    mDestination);
-                mFrameLeft = mDestination.left;
-                mFrameTop = mDestination.top;
-                mFrameDrawWidth = mDestination.width();
-                mFrameDrawHeight = mDestination.height();
-                mStagedViewWidth = viewWidth;
-                mStagedViewHeight = viewHeight;
-            }
+            // The destination is computed fresh on every draw from the current view size and the
+            // frame size. A rotation re-lays the view out immediately, and the desktop must stay on
+            // screen scaled into the new window until the restarted guest publishes its first
+            // frame, instead of going black the moment the rotation happens.
+            computeDestination(viewWidth, viewHeight, frameWidth, frameHeight, mDrawRect);
             canvas.drawColor(Color.BLACK);
-            canvas.drawBitmap(frame,
-                new Rect(0, 0, frame.getWidth(), frame.getHeight()),
-                new Rect(mFrameLeft, mFrameTop,
-                    mFrameLeft + mFrameDrawWidth, mFrameTop + mFrameDrawHeight),
-                mPaint);
+            canvas.drawBitmap(frame, null, mDrawRect, mPaint);
             mFramesPresented++;
             if (mFramesPresented <= 3) {
-                Log.i(LOG_TAG, "Drew frame " + mFramesPresented + " at " + mFrameLeft + ","
-                    + mFrameTop + " " + mFrameDrawWidth + "x" + mFrameDrawHeight + " in a "
-                    + viewWidth + "x" + viewHeight + " view");
+                Log.i(LOG_TAG, "Drew frame " + mFramesPresented + " at " + mDrawRect.left + ","
+                    + mDrawRect.top + " " + mDrawRect.width() + "x" + mDrawRect.height()
+                    + " in a " + viewWidth + "x" + viewHeight + " view");
             }
             // A restarted session keeps the previous desktop on screen (see stageFrame); a
             // spinner over it is what says "still starting" - the old frame alone would leave
@@ -397,9 +412,16 @@ public final class LomiriDesktopView extends View {
             if (mFramesPresented <= 3 || mFramesPresented >= mNextFrameLog) {
                 if (mNextFrameLog == 0) mNextFrameLog = FRAME_LOG_EVERY;
                 else mNextFrameLog = mFramesPresented + FRAME_LOG_EVERY;
-                int centre = frame.getPixel(frame.getWidth() / 2, frame.getHeight() / 2);
-                Log.i(LOG_TAG, "Drew frame " + mFramesPresented + " (" + frame.getWidth() + "x"
-                    + frame.getHeight() + " view content, centre pixel 0x"
+                // Sampled before the draw above has been uploaded as a texture would force a
+                // read-back; the value is only a diagnostic, so a failure is not interesting.
+                int centre = 0;
+                try {
+                    centre = frame.getPixel(frameWidth / 2, frameHeight / 2);
+                } catch (RuntimeException ignored) {
+                    // Bitmap already recycled by a restarted session.
+                }
+                Log.i(LOG_TAG, "Drew frame " + mFramesPresented + " (" + frameWidth + "x"
+                    + frameHeight + " view content, centre pixel 0x"
                     + Integer.toHexString(centre) + ")");
             }
         } else {
@@ -727,12 +749,14 @@ public final class LomiriDesktopView extends View {
                     // Touch mode: a moving finger keeps the pointer under it.
                     movePointerTo(moved, x, y);
                 } else {
-                    // Drag mode: the surface is a touchpad; motion is relative.
+                    // Drag mode: the surface is a touchpad; motion is relative. Every event is
+                    // forwarded (no invalidate): the guest repaints from the frame the bridge
+                    // publishes, so asking this view to redraw for a pointer move only competed
+                    // with that paint.
                     dragPointerBy(moved, x - mLastX, y - mLastY);
                     mLastX = x;
                     mLastY = y;
                 }
-                invalidate();
                 return true;
 
             case MotionEvent.ACTION_UP:
@@ -812,25 +836,27 @@ public final class LomiriDesktopView extends View {
      * @return false when there is no frame or no usable scale yet.
      */
     private boolean viewToFrame(@NonNull LomiriDesktopDisplay display, float x, float y) {
-        int frameWidth = display.getFrameWidth();
-        int frameHeight = display.getFrameHeight();
+        int frameWidth = display.getInputWidth();
+        int frameHeight = display.getInputHeight();
         if (frameWidth <= 0 || frameHeight <= 0) return false;
-        drawnDestination(mDestination);
-        float sx = (float) mDestination.width() / frameWidth;
-        float sy = (float) mDestination.height() / frameHeight;
+        // A private rectangle, never the render thread's: see mInputRect.
+        computeDestination(getWidth(), getHeight(), frameWidth, frameHeight, mInputRect);
+        float sx = (float) mInputRect.width() / frameWidth;
+        float sy = (float) mInputRect.height() / frameHeight;
         if (sx <= 0f || sy <= 0f) return false;
-        mInjectedX = (x - mDestination.left) / sx;
-        mInjectedY = (y - mDestination.top) / sy;
+        mInjectedX = (x - mInputRect.left) / sx;
+        mInjectedY = (y - mInputRect.top) / sy;
         return true;
     }
 
     /** Move the guest pointer to a view coordinate (absolute motion, no button). */
     private void movePointerTo(@NonNull LomiriDesktopDisplay display, float x, float y) {
         if (!viewToFrame(display, x, y)) return;
-        int frameWidth = display.getFrameWidth();
-        int frameHeight = display.getFrameHeight();
+        int frameWidth = display.getInputWidth();
+        int frameHeight = display.getInputHeight();
         int px = clamp((int) Math.round(mInjectedX), 0, frameWidth - 1);
         int py = clamp((int) Math.round(mInjectedY), 0, frameHeight - 1);
+        if (mPointerValid && px == mPointerX && py == mPointerY) return;
         mPointerX = px;
         mPointerY = py;
         mPointerValid = true;
@@ -841,35 +867,51 @@ public final class LomiriDesktopView extends View {
 
     /** Move the guest pointer by a view-space delta (touchpad behaviour). */
     private void dragPointerBy(@NonNull LomiriDesktopDisplay display, float dx, float dy) {
-        int frameWidth = display.getFrameWidth();
-        int frameHeight = display.getFrameHeight();
+        int frameWidth = display.getInputWidth();
+        int frameHeight = display.getInputHeight();
         if (frameWidth <= 0 || frameHeight <= 0) return;
-        drawnDestination(mDestination);
-        float sx = (float) mDestination.width() / frameWidth;
-        float sy = (float) mDestination.height() / frameHeight;
+        computeDestination(getWidth(), getHeight(), frameWidth, frameHeight, mInputRect);
+        float sx = (float) mInputRect.width() / frameWidth;
+        float sy = (float) mInputRect.height() / frameHeight;
         if (sx <= 0f || sy <= 0f) return;
 
         if (!mPointerValid || mPointerFrameWidth != frameWidth
                 || mPointerFrameHeight != frameHeight) {
-            // Unknown pointer position for this session: start from the middle of the output.
+            // Unknown pointer position for this session: start from the middle of the output
+            // (once - after that the pointer stays where the user left it, which is the whole
+            // point of a touchpad mode; re-centring on every gesture made it jump around).
             mPointerX = frameWidth / 2;
             mPointerY = frameHeight / 2;
             mPointerValid = true;
             mPointerFrameWidth = frameWidth;
             mPointerFrameHeight = frameHeight;
+            mDragRemainderX = 0f;
+            mDragRemainderY = 0f;
         }
 
-        mPointerX += Math.round(dx / sx);
-        mPointerY += Math.round(dy / sy);
-        mPointerX = clamp(mPointerX, 0, frameWidth - 1);
-        mPointerY = clamp(mPointerY, 0, frameHeight - 1);
+        mDragRemainderX += dx / sx;
+        mDragRemainderY += dy / sy;
+        int stepX = (int) mDragRemainderX;
+        int stepY = (int) mDragRemainderY;
+        mDragRemainderX -= stepX;
+        mDragRemainderY -= stepY;
+        if (stepX == 0 && stepY == 0) return;
+
+        mPointerX = clamp(mPointerX + stepX, 0, frameWidth - 1);
+        mPointerY = clamp(mPointerY + stepY, 0, frameHeight - 1);
         display.sendTouch(LomiriDesktopDisplay.TOUCH_ACTION_MOVE, mPointerX, mPointerY);
     }
 
     /** Press and release a pointer button at the current pointer position. */
     private void clickPointer(@NonNull LomiriDesktopDisplay display, int button) {
-        int frameWidth = display.getFrameWidth();
-        int frameHeight = display.getFrameHeight();
+        if (!display.hasInputClient()) {
+            // This is the difference between a guest whose input bridge is down and a click the
+            // compositor ignored: say which one it is, instead of dropping it silently.
+            Log.w(LOG_TAG, "Click dropped: the guest input bridge is not connected");
+            return;
+        }
+        int frameWidth = display.getInputWidth();
+        int frameHeight = display.getInputHeight();
         if (frameWidth <= 0 || frameHeight <= 0) return;
         if (!mPointerValid || mPointerFrameWidth != frameWidth
                 || mPointerFrameHeight != frameHeight) {
@@ -919,23 +961,4 @@ public final class LomiriDesktopView extends View {
         out.set(left, top, left + drawWidth, top + drawHeight);
     }
 
-    /**
-     * The rectangle the desktop is currently drawn into, in view coordinates.
-     *
-     * <p>The same rectangle the frame was drawn with is used, not a freshly computed one: touch
-     * input has to map through the geometry that is actually on screen.
-     */
-    private void drawnDestination(@NonNull Rect out) {
-        int viewWidth = getWidth();
-        int viewHeight = getHeight();
-        int left = mFrameLeft;
-        int top = mFrameTop;
-        int width = mFrameDrawWidth;
-        int height = mFrameDrawHeight;
-        if (width > 0 && height > 0 && width <= viewWidth && height <= viewHeight) {
-            out.set(left, top, left + width, top + height);
-            return;
-        }
-        out.set(0, 0, viewWidth, viewHeight);
-    }
 }

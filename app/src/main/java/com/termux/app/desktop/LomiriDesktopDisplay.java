@@ -151,6 +151,8 @@ public final class LomiriDesktopDisplay {
     private LocalServerSocket mInputServer;
     private volatile LocalSocket mInputClient;
     private volatile OutputStream mInputOut;
+    /** Whether the "no bridge connected" warning has been logged for the current outage. */
+    private boolean mLoggedMissingInput;
     private Thread mInputAcceptThread;
 
     public LomiriDesktopDisplay(File runtimeDir, int maxWidth, int maxHeight) {
@@ -457,6 +459,23 @@ public final class LomiriDesktopDisplay {
         return mFrameHeight;
     }
 
+    /**
+     * The width the guest is rendering at, for input mapping.
+     *
+     * <p>Falls back to the geometry in the published header when no frame has been polled yet.
+     * Input used to be dropped entirely until the first frame arrived (the frame size was 0), which
+     * is why a tap during the come-up did nothing at all; the compositor already knows the size it
+     * was started with, so the pointer can be positioned from the very first touch.
+     */
+    public synchronized int getInputWidth() {
+        return mFrameWidth > 0 ? mFrameWidth : mGeometryWidth;
+    }
+
+    /** @see #getInputWidth() */
+    public synchronized int getInputHeight() {
+        return mFrameHeight > 0 ? mFrameHeight : mGeometryHeight;
+    }
+
     @Nullable
     public synchronized Bitmap pollFrame() {
         if (mMap == null) {
@@ -647,6 +666,7 @@ public final class LomiriDesktopDisplay {
                     LocalSocket client = mInputServer.accept();
                     mInputOut = client.getOutputStream();
                     mInputClient = client;
+                    mLoggedMissingInput = false;
                     Log.i(LOG_TAG, "Guest input bridge connected");
                 } catch (IOException e) {
                     if (!Thread.currentThread().isInterrupted())
@@ -700,7 +720,17 @@ public final class LomiriDesktopDisplay {
 
     private synchronized void sendRecord(int type, int action, int x, int y, int code, int modifiers) {
         OutputStream out = mInputOut;
-        if (out == null) return;
+        if (out == null) {
+            // Once per outage: input that is written into nothing is otherwise invisible, and
+            // "the desktop ignores every tap" looks exactly like a compositor that rejects
+            // the events.
+            if (!mLoggedMissingInput) {
+                mLoggedMissingInput = true;
+                Log.w(LOG_TAG, "Dropping input: the guest bridge is not connected to "
+                    + INPUT_SOCKET_NAME);
+            }
+            return;
+        }
 
         ByteBuffer record = ByteBuffer.allocate(INPUT_RECORD_SIZE).order(ByteOrder.LITTLE_ENDIAN);
         record.put((byte) type);

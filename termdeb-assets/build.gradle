@@ -1082,9 +1082,10 @@ task termdebBuildSummary {
 /**
  * prepareTermDebDesktopAssets - Stage the Lomiri desktop overlay into the APK assets.
  *
- * This is the ONLY asset step added for the Lomiri desktop build and it is never
- * invoked by the existing terminals build (which does not call it), so the original
- * TermDeb build and its packaging stay byte-for-byte unaffected.
+ * Wired into the app's asset merge tasks from app/build.gradle: an APK whose
+ * staged copy is stale ships an old session script, and the runtime installer has
+ * no way to notice - which is how a fix for the guest session never reached the
+ * device.
  *
  * The heavy payload (Lomiri, Mir and their dependencies) lives inside the Debian
  * trixie rootfs and is installed at build time by
@@ -1108,20 +1109,39 @@ task prepareTermDebDesktopAssets {
         guestDir.mkdirs()
 
         def configDir = new File(rootDir, 'termdeb-assets/config')
+        // Runs for every variant now, so a tree that does not carry the desktop sources
+        // (the terminals-only layout) must still build: it simply stages nothing.
         def copyOverlay = { String srcName, File dest ->
             def src = new File(configDir, srcName)
             if (!src.exists()) {
-                throw new GradleException('Desktop overlay source missing: ' + src.absolutePath)
+                logger.quiet('  [desktop] no ' + srcName + '; nothing staged')
+                return false
             }
             java.nio.file.Files.copy(src.toPath(), dest.toPath(),
                 java.nio.file.StandardCopyOption.REPLACE_EXISTING)
             logger.quiet('  [desktop] ' + srcName + ' -> ' + dest.absolutePath)
+            return true
         }
 
-        copyOverlay('termdeb-desktop', new File(hostDir, 'termdeb-desktop'))
-        copyOverlay('termdeb-desktop-session', new File(guestDir, 'termdeb-desktop-session'))
+        if (!copyOverlay('termdeb-desktop', new File(hostDir, 'termdeb-desktop'))
+                || !copyOverlay('termdeb-desktop-session', new File(guestDir, 'termdeb-desktop-session'))) {
+            logger.quiet('  [desktop] desktop overlay not staged (this tree has no desktop sources)')
+            return
+        }
 
-        def version = project.findProperty('TERMDEB_VERSION') ?: '0.1.0'
+        // The version is content-addressed on top of TERMDEB_VERSION: the installer compares it
+        // with what it recorded in its marker and re-installs the overlay when they differ
+        // (TermuxInstaller.isDesktopHostOverlayCurrent). A fixed version meant that every APK
+        // upgrade kept the guest session script it had installed first, and none of the desktop
+        // fixes ever reached the device.
+        def sha256 = { File f ->
+            def md = java.security.MessageDigest.getInstance('SHA-256')
+            md.update(f.bytes)
+            md.digest().encodeHex().toString()
+        }
+        def fingerprint = (sha256(new File(configDir, 'termdeb-desktop'))
+            + sha256(new File(configDir, 'termdeb-desktop-session'))).take(24)
+        def version = (project.findProperty('TERMDEB_VERSION') ?: '0.1.0') + '+' + fingerprint
         def versionFile = new File(desktopAssetsDir, 'termdeb-desktop-version.json')
         versionFile.text = '{\n' +
             '  "desktop_version": "' + version + '",\n' +
@@ -1129,6 +1149,7 @@ task prepareTermDebDesktopAssets {
             '  "shell": "lomiri",\n' +
             '  "transport": "shared-memory"\n' +
             '}\n'
+        logger.quiet('  [desktop] overlay version ' + version)
 
         logger.quiet('  [desktop] Lomiri desktop overlay staged at ' + desktopAssetsDir.absolutePath)
     }

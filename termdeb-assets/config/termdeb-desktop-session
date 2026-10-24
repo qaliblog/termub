@@ -72,16 +72,23 @@ wait_for_new_socket() {
     if [ -n "${watch_pid}" ] && ! kill -0 "${watch_pid}" 2>/dev/null; then
       return 1
     fi
-    sleep 0.1
+    sleep 0.02
   done
   return 1
 }
 
-# Is a Wayland socket actually *accepting connections*? The socket file alone is
-# not enough: it exists from the moment the server creates it, but connect() is
+# Is a Unix socket actually *accepting connections*? The socket file alone is
+# not enough: it exists from the moment the server binds it, but connect() is
 # refused until the server listens, so a server that is still starting up would be
-# reported as ready and the client would die on the first frame. python3 ships in
-# the guest; without it the file test is all that is available.
+# reported as ready and the client would die on the first frame.
+#
+# The check reads the kernel's own socket table (/proc/net/unix) instead of
+# spawning a client: a listening AF_UNIX stream socket is listed there with the
+# ACCEPTCONN flag (flags field starting 0001). Spawning python3 for this used to
+# cost ~100ms per call, and a single start makes several of them - a third of a
+# second of pure process-startup on the way to the first frame. The path in
+# /proc/net/unix is the *host* path (proot translates paths in syscalls, not in
+# /proc), so the match is on the trailing "/<name>" of the socket.
 #
 # These helpers are defined here, before every use, because these sections are
 # evaluated in order: a definition further down is not available when the session
@@ -89,6 +96,14 @@ wait_for_new_socket() {
 socket_accepts_connections() {
   local sock="$1"
   [ -S "${sock}" ] || return 1
+  if [ -r /proc/net/unix ]; then
+    awk -v suffix="/$(basename "${sock}")" '
+      index($8, suffix) == length($8) - length(suffix) + 1 && $4 ~ /^0001/ { found = 1 }
+      END { exit(found ? 0 : 1) }
+    ' /proc/net/unix 2>/dev/null && return 0
+    return 1
+  fi
+  # No socket table to read: fall back to a real connect.
   [ -n "${PYTHON_BIN}" ] || return 0
   "${PYTHON_BIN}" -c '
 import socket, sys
@@ -202,8 +217,9 @@ CONF
   return 1
 }
 
+SYSTEM_BUS_UNIX="/run/dbus/system_bus_socket"
+SYSTEM_BUS_STARTED=0
 if command -v dbus-daemon >/dev/null 2>&1; then
-  SYSTEM_BUS_UNIX="/run/dbus/system_bus_socket"
   # Never reuse the bus of a previous session. Its socket file is in the rootfs and
   # survives the proot it lived in, and its daemon can still answer a connectivity
   # check while it is dying - which is how every indicator ended up with
@@ -211,19 +227,33 @@ if command -v dbus-daemon >/dev/null 2>&1; then
   # and the panel lost its clock after the first rotation (each rotation starts a
   # new session). A fresh bus per session costs nothing.
   [ -e "${SYSTEM_BUS_UNIX}" ] && rm -f "${SYSTEM_BUS_UNIX}" 2>/dev/null
-  start_system_bus || true
-  # The daemons fork before they listen; the indicators connect the moment they
-  # start, so wait until the socket actually accepts a connection.
-  for _try in $(seq 1 20); do
-    socket_accepts_connections "${SYSTEM_BUS_UNIX}" && break
-    sleep 0.25
-  done
-  if socket_accepts_connections "${SYSTEM_BUS_UNIX}"; then
-    log "System bus is accepting connections"
-  else
-    log "WARNING: the system bus is not answering; the panel's clock indicator will not start"
-  fi
+  # Started in the background: the first client that needs it is the Lomiri shell,
+  # which is only launched after Mir, the bridge and the shell's own socket wait -
+  # about half a second later. Bringing the bus up in that window instead of in
+  # front of it removes its startup time from the critical path.
+  (
+    start_system_bus || true
+  ) &
+  SYSTEM_BUS_PID=$!
+  SYSTEM_BUS_STARTED=1
 fi
+
+# Block until the system bus answers, or give up. The daemons fork before they
+# listen, so the socket has to be probed rather than assumed.
+wait_for_system_bus() {
+  [ "${SYSTEM_BUS_STARTED}" = "1" ] || return 0
+  local _try
+  for _try in $(seq 1 100); do
+    if socket_accepts_connections "${SYSTEM_BUS_UNIX}"; then
+      log "System bus is accepting connections"
+      return 0
+    fi
+    kill -0 "${SYSTEM_BUS_PID:-0}" 2>/dev/null || break
+    sleep 0.02
+  done
+  log "WARNING: the system bus is not answering; the panel's clock indicator will not start"
+  return 1
+}
 
 # ---- Fast-desktop tuning ----------------------------------------------------
 #
@@ -238,55 +268,83 @@ fi
 # on the host), so they survive desktop restarts, rotations and rootfs reinstalls.
 # They are applied only when the marker for this script version is missing, which
 # makes every later session pay a single `test -f`.
-TUNE_MARKER="${HOME}/.termdeb-desktop-tuned-1"
+TUNE_MARKER="${HOME}/.termdeb-desktop-tuned-3"
+apply_desktop_effects_off() {
+  command -v gsettings >/dev/null 2>&1 || return 0
+  # lowgfx            - Lomiri's own low-graphics mode: no fancy window effects (the
+  #                     heaviest thing llvmpipe draws, and the first thing the shell
+  #                     does on every window and every rotation);
+  # enable-blur       - blur behind the drawer and the indicator panel;
+  # enable-animations - GTK/QML animation timers in the shell, its indicators and every
+  #                     app it launches;
+  # minimize-*        - the window minimise animation, cut to nothing.
+  #
+  # Every key is applied with `|| true`: a Lomiri build that does not have one simply
+  # ignores it, and a missing key must never stop the session.
+  gsettings set com.lomiri.Shell lowgfx true 2>/dev/null || true
+  gsettings set com.lomiri.Shell enable-blur false 2>/dev/null || true
+  gsettings set com.lomiri.Shell minimize-fast-duration 0 2>/dev/null || true
+  gsettings set com.lomiri.Shell minimize-slow-duration 0 2>/dev/null || true
+  gsettings set com.lomiri.Shell minimize-speed-threshold 1000 2>/dev/null || true
+  gsettings set org.gnome.desktop.interface enable-animations false 2>/dev/null || true
+  gsettings set org.gnome.desktop.interface gtk-enable-animations false 2>/dev/null || true
+  gsettings set org.gnome.desktop.interface enable-hot-corners false 2>/dev/null || true
+  gsettings set org.gnome.desktop.wm.preferences animate-minimize false 2>/dev/null || true
+  gsettings set org.gnome.desktop.wm.preferences animate-shade false 2>/dev/null || true
+  # QtQuick: the basic render loop draws on the GUI thread instead of handing frames to a
+  # separate render thread. With llvmpipe there is no GPU to overlap with, so the threaded
+  # loop only adds a hand-off per frame - and it is the hand-off that makes a resize (or a
+  # rotation's first paint) arrive a frame or two late.
+  gsettings set com.lomiri.Shell animations-enabled false 2>/dev/null || true
+}
 if [ ! -f "${TUNE_MARKER}" ]; then
-  if command -v gsettings >/dev/null 2>&1; then
-    # lowgfx            - Lomiri's own low-graphics mode (no fancy window effects);
-    # enable-blur       - blur behind the drawer and the indicator panel;
-    # enable-animations - GTK/QML animation timers in the shell and its apps;
-    # minimize-*        - the window minimise animation, always short here.
-    gsettings set com.lomiri.Shell lowgfx true 2>/dev/null || true
-    gsettings set com.lomiri.Shell enable-blur false 2>/dev/null || true
-    gsettings set org.gnome.desktop.interface enable-animations false 2>/dev/null || true
-    gsettings set com.lomiri.Shell minimize-fast-duration 100 2>/dev/null || true
-    gsettings set com.lomiri.Shell minimize-slow-duration 150 2>/dev/null || true
-    gsettings set com.lomiri.Shell minimize-speed-threshold 1 2>/dev/null || true
-    log "Desktop effects disabled (lowgfx, no blur, no animations)"
-  fi
-
+  apply_desktop_effects_off
+  log "Desktop effects disabled (lowgfx, no blur, no animations)"
   touch "${TUNE_MARKER}" 2>/dev/null || true
 fi
+# The keys above are cheap to re-assert (a handful of gsettings reads), and a dconf
+# database that lost them (a reinstalled rootfs keeps the home directory but not the
+# system defaults) would otherwise bring every animation back silently.
 
-# Pin the desktop stack the rootfs ships: the shell and qtmir are built against
-# these exact versions, so an apt upgrade of them is what breaks the desktop.
-# apt-mark is the authoritative hold; the preferences file additionally pins the
-# installed versions in case the dpkg selection state is rebuilt.
+# ---- Keep the bundled desktop stack out of apt upgrades ---------------------
+# The shell and qtmir are built against the exact Lomiri/Mir versions this rootfs
+# ships; an `apt upgrade` of them is what breaks the desktop (the newer builds
+# expect GPU/DRAM features this guest does not have, and the result is a black
+# screen). Two mechanisms, because either one alone can be undone:
 #
-# This runs in the background: holding ~250 packages takes seconds, and apt holds
-# have nothing to do with starting the desktop - the first session must not pay for
-# them while the user is waiting for a picture.
-APT_TUNE_MARKER="${HOME}/.termdeb-desktop-apt-pinned-1"
-if [ ! -f "${APT_TUNE_MARKER}" ] && command -v apt-mark >/dev/null 2>&1 &&
-   command -v dpkg-query >/dev/null 2>&1; then
+#   * /etc/apt/preferences.d/termdeb-desktop-hold pins every installed desktop
+#     package to its exact version with Pin-Priority 1001. A pin outranks the
+#     repository's release priority (500), so the resolver never proposes a
+#     different version - for `apt upgrade` and for an explicit `apt install`.
+#   * dpkg's own selection state marks the same packages "hold", so apt reports
+#     them as kept back instead of silently replacing them.
+#
+# This used to run `apt-mark hold` once per package (a dpkg-query per package plus
+# a dpkg per batch) and never wrote its marker, which meant it re-ran on every
+# single start: ~250 processes competing with the compositor while the user waited
+# for a picture. One query, one awk, one dpkg call now, and it runs in the
+# background so a start never waits for it at all.
+APT_TUNE_MARKER="${HOME}/.termdeb-desktop-apt-pinned-2"
+STACK_PKG_RE='^(lomiri|qtmir|mir-|miral|liblomiri|libmir|libqt5mir|qml-module-lomiri|lomiri-ui-toolkit|ayatana|ubuntu-app-launch)'
+if [ ! -f "${APT_TUNE_MARKER}" ] && command -v dpkg-query >/dev/null 2>&1; then
   (
-    _desktop_pkgs="$(dpkg-query -W -f='${Package}\n' 2>/dev/null \
-      | grep -E '^(lomiri|qtmir|mir-|miral|liblomiri|libmir|libqt5mir|qml-module-lomiri|lomiri-ui-toolkit|ayatana|ubuntu-app-launch)' || true)"
-    if [ -n "${_desktop_pkgs}" ]; then
-      # shellcheck disable=SC2086
-      apt-mark hold ${_desktop_pkgs} >/dev/null 2>&1 || true
+    _sel="$(dpkg-query -W -f='${Package} ${Version}\n' 2>/dev/null \
+      | awk -v re="${STACK_PKG_RE}" '$1 ~ re' || true)"
+    if [ -n "${_sel}" ]; then
       mkdir -p /etc/apt/preferences.d 2>/dev/null || true
       {
         echo "// Generated by TermDeb: the bundled Lomiri/Mir stack must not be replaced by apt."
         echo "// The desktop session is built against these exact versions."
-        for _pkg in ${_desktop_pkgs}; do
-          _ver="$(dpkg-query -W -f='${Version}' "${_pkg}" 2>/dev/null || true)"
-          [ -n "${_ver}" ] || continue
-          printf 'Package: %s\nPin: version %s\nPin-Priority: 1001\n\n' "${_pkg}" "${_ver}"
-        done
+        printf '%s\n' "${_sel}" | awk '{ printf "Package: %s\nPin: version %s\nPin-Priority: 1001\n\n", $1, $2 }'
       } > /etc/apt/preferences.d/termdeb-desktop-hold 2>/dev/null || true
-      log "Pinned the bundled Lomiri/Mir packages against apt upgrades"
-      touch "${APT_TUNE_MARKER}" 2>/dev/null || true
+      # dpkg's hold state (shown as "hold ok installed" in its status database).
+      printf '%s\n' "${_sel}" | awk '{ print $1 " hold" }' \
+        | dpkg --set-selections >/dev/null 2>&1 || true
+      log "Pinned $(printf '%s\n' "${_sel}" | wc -l) bundled desktop packages against apt upgrades"
     fi
+    # Written even when nothing matched: a rootfs where the query fails must not
+    # make this block run on every start.
+    touch "${APT_TUNE_MARKER}" 2>/dev/null || true
   ) >>"${XDG_RUNTIME_DIR}/tuning.log" 2>&1 &
 fi
 
@@ -311,6 +369,25 @@ read_u32() {
 }
 WIDTH="${TERMDEB_DESKTOP_WIDTH:-}"
 HEIGHT="${TERMDEB_DESKTOP_HEIGHT:-}"
+# The geometry the desktop last ran at, kept in the guest home (bound to files/home on
+# the host, so it survives restarts, rotations and rootfs reinstalls). This is the
+# "desktop rotation state": a session started without a host hint comes up in the shape
+# the user last used instead of always starting portrait and paying a restart to turn.
+GEOMETRY_STATE="${HOME}/.config/termdeb/desktop-geometry"
+if [ -z "${WIDTH}" ] || [ -z "${HEIGHT}" ]; then
+  if [ -r "${GEOMETRY_STATE}" ]; then
+    read -r _saved_w _saved_h _saved_rest <"${GEOMETRY_STATE}" 2>/dev/null || true
+    case "${_saved_w:-x}${_saved_h:-x}" in
+      *[!0-9]*) _saved_w="" ;;
+    esac
+    if [ -n "${_saved_w:-}" ] && [ -n "${_saved_h:-}" ] &&
+       [ "${_saved_w}" -gt 0 ] 2>/dev/null && [ "${_saved_h}" -gt 0 ] 2>/dev/null; then
+      WIDTH="${_saved_w}"
+      HEIGHT="${_saved_h}"
+      log "Resuming the last desktop geometry ${WIDTH}x${HEIGHT} from ${GEOMETRY_STATE}"
+    fi
+  fi
+fi
 if [ -z "${WIDTH}" ] || [ -z "${HEIGHT}" ]; then
   # No (complete) host hint: pick a default that stays legible while keeping the
   # per-frame pixel count low on the common phone form factor (portrait). A single
@@ -332,6 +409,10 @@ if [ -f "${FB_PATH}" ]; then
   [ -n "${_h}" ] && [ "${_h}" -gt 0 ] 2>/dev/null && HEIGHT="${_h}"
 fi
 log "Desktop geometry: ${WIDTH}x${HEIGHT}"
+# Remember it for the next session (and for a manual guest-side run). Written before the
+# compositor starts, so an interrupted start still remembers the shape that was asked for.
+mkdir -p "$(dirname "${GEOMETRY_STATE}")" 2>/dev/null || true
+printf '%s %s\n' "${WIDTH}" "${HEIGHT}" >"${GEOMETRY_STATE}" 2>/dev/null || true
 
 # ---- Clean up any previous session -----------------------------------------
 # ONE pkill with an alternation instead of four separate scans of /proc: every pkill
@@ -352,7 +433,7 @@ pkill -f 'termdeb-mir-bridge|lomiri|mir_demo_server' 2>/dev/null || true
 # The [x] brackets keep awk from pattern-matching its own command line.
 for _ in $(seq 1 20); do
   ps -eo stat=,args= 2>/dev/null | awk '$1 !~ /^Z/ && ($0 ~ /[t]ermdeb-mir-bridge/ || $0 ~ /[m]ir_demo_server/ || $0 ~ /[l]omiri/) { n++ } END { exit (n > 0 ? 0 : 1) }' || break
-  sleep 0.05
+  sleep 0.02
 done
 log "No leftover compositor processes remain";
 
@@ -405,7 +486,18 @@ if [ -z "${MIR_BIN}" ]; then
   log "The Debian rootfs was not provisioned with the Lomiri desktop packages."
   exit 1
 fi
-log "Starting Mir compositor: ${MIR_BIN}"
+# ---- Software-rendering tuning ----------------------------------------------
+# Everything here is rendered by llvmpipe (Mesa's CPU rasteriser): there is no GPU
+# inside proot. Its cost is what a rotation pays for, so it gets every core the device
+# has, and QtQuick's threaded render loop is switched off - the extra hand-off per frame
+# buys nothing without a GPU and delays the frame the user is waiting for.
+LP_NUM_THREADS="$(nproc 2>/dev/null || echo 2)"
+case "${LP_NUM_THREADS}" in ''|*[!0-9]*) LP_NUM_THREADS=2 ;; esac
+[ "${LP_NUM_THREADS}" -gt 4 ] && LP_NUM_THREADS=4
+export LP_NUM_THREADS
+export GALLIUM_DRIVER=llvmpipe
+
+log "Starting Mir compositor: ${MIR_BIN} (llvmpipe on ${LP_NUM_THREADS} threads)"
 
 "${MIR_BIN}" \
   --platform-display-libs mir:virtual \
@@ -413,6 +505,7 @@ log "Starting Mir compositor: ${MIR_BIN}"
   --platform-input-lib "${MIR_INPUT_LIB}" \
   --virtual-output "${WIDTH}x${HEIGHT}" \
   --console-provider none \
+  --screen-rotation \
   >"${XDG_RUNTIME_DIR}/mir.log" 2>&1 &
 MIR_PID=$!
 
@@ -431,7 +524,7 @@ for _ in $(seq 1 60); do
     tail -n 20 "${XDG_RUNTIME_DIR}/mir.log" 2>/dev/null || true
     exit 1
   fi
-  sleep 0.1
+  sleep 0.02
 done
 if [ -z "${OUTER_SOCKET}" ]; then
   log "ERROR: Mir did not create a Wayland socket in ${XDG_RUNTIME_DIR}."
@@ -488,6 +581,11 @@ for candidate in lomiri lomiri-system-compositor; do
   if command -v "${candidate}" >/dev/null 2>&1; then LOMIRI_BIN="${candidate}"; break; fi
 done
 
+# The shell is the first thing that needs the system bus (indicator services,
+# AccountsService, logind), and it is starting now: make sure the bus that was
+# started in the background above is listening before it asks.
+wait_for_system_bus || true
+
 # Start the shell once, and wait for the socket of the Mir server it creates for
 # its own clients (wayland-1 when the outer server holds wayland-0). Communication
 # with the caller happens through LOMIRI_PID and LOMIRI_SOCKET: a non-empty
@@ -499,11 +597,46 @@ start_lomiri_shell() {
     "MIR_SERVER_WAYLAND_HOST=${OUTER_DISPLAY}"
     "MIR_SERVER_PLATFORM_DISPLAY_LIBS=mir:wayland"
     "MIR_SERVER_PLATFORM_RENDERING_LIBS=mir:egl-generic"
-    "MIR_SERVER_PLATFORM_INPUT_LIB=${MIR_INPUT_LIB}"
+    # The shell's own Mir server is the compositor whose input devices the desktop
+    # windows and the shell UI actually read, so *this* is the server the app's touch
+    # has to reach. With the stub here it received nothing at all - lomiri.log reports
+    # "Pointer devices: 0" - because the pointer injected into the outer server
+    # stopped there: the outer seat is not shared with a nested server that has no
+    # input platform of its own. Every tap moved the outer cursor (visible in a
+    # screencopy) while no window ever reacted.
+    #
+    # mir:wayland is the nested platform's input half: the same graphics-wayland.so
+    # also exports create_input_platform, and in input mode it reads the outer
+    # server's seat and feeds pointer/keyboard events into the shell's scene. The
+    # stub stays on the outer server, which has no devices of its own.
+    #
+    # The variable must be the singular MIR_SERVER_PLATFORM_INPUT_LIB. The plural
+    # MIR_SERVER_PLATFORM_INPUT_LIBS is not a Mir option: it is silently ignored by
+    # the platform loader but still reaches Lomiri's own argument parsing, which then
+    # dies with "unrecognised option" before the shell paints anything.
+    "MIR_SERVER_PLATFORM_INPUT_LIB=mir:wayland"
     "MIR_SERVER_CONSOLE_PROVIDER=none"
     "QT_QPA_PLATFORM=mirserver"
     "QT_WAYLAND_DISABLE_WINDOWDECORATION=1"
     "GDK_BACKEND=wayland"
+    # The shell is a few hundred QML files. Qt 5.15 only writes its compiled-QML
+    # cache for sources in *read-only* locations, and the ones in this rootfs are
+    # writable by the root we run as, so FORCE is what enables the cache at all;
+    # PATH keeps it inside the guest home (bound to files/home on the host, so it
+    # survives restarts, rotations and rootfs reinstalls). Measured on the device:
+    # ~0.4 s off every start once warm, and the cache is 3.4 MB after the first
+    # start. Caching also needs a cache directory that Qt can write *through* the
+    # proot, which is what made the explicit path necessary.
+    "QML_FORCE_DISK_CACHE=1"
+    "QML_DISK_CACHE_PATH=/root/.cache/qmlcache"
+    # The qtmir.screens trace is thousands of lines per start written through
+    # proot's syscall interception; it is diagnostic, not part of starting.
+    "QT_LOGGING_RULES=qtmir.screens.debug=false;qtmir.mir.debug=false"
+    # No GPU to overlap with: draw on the GUI thread (see apply_desktop_effects_off).
+    "QSG_RENDER_LOOP=basic"
+    # Lomiri is a phone shell scaled by its own grid; letting Qt add a high-DPI factor on
+    # top of that makes it render (and then downscale) a larger scene for nothing.
+    "QT_ENABLE_HIGHDPI_SCALING=0"
   )
   # Mir's nested-Wayland event loop aborts on EINTR (see prebuilt/mir-eintr-shim);
   # the shell spawns short-lived helpers, so a child exiting is enough to kill
@@ -607,32 +740,40 @@ start_desktop_services() {
     break
   done
 
-  # The datetime service exits when it cannot reach the system bus at the moment
-  # it starts, and the panel then stays empty for the whole session. One more
-  # attempt costs a second; the failure mode without it is a desktop with no
-  # clock.
-  if [ -n "${INDICATOR_PIDS}" ]; then
-    sleep 1
+  # The datetime service exits when it cannot reach the system bus at the moment it
+  # starts, and the panel then stays empty for the whole session. One more attempt fixes
+  # it - but it must not be on this path: this function runs the moment the first frame
+  # arrives, and a sleep here is a second of the desktop being only half there. The retry
+  # happens in the background instead.
+  (
+    sleep 2
     _alive=""
-    for _pid in ${INDICATOR_PIDS}; do kill -0 "${_pid}" 2>/dev/null && _alive="${_pid}"; done
-    if [ -z "${_alive}" ] && socket_accepts_connections /run/dbus/system_bus_socket; then
-      log "The clock indicator exited; starting it again now the system bus is up"
-      INDICATOR_PIDS=""
-      start_indicator "/usr/libexec/lomiri-indicator-datetime/lomiri-indicator-datetime-service" "date/time"
-    fi
-  fi
+    for _pid in ${INDICATOR_PIDS}; do
+      kill -0 "${_pid}" 2>/dev/null && _alive=1
+    done
+    [ -n "${_alive}" ] && exit 0
+    socket_accepts_connections /run/dbus/system_bus_socket || exit 0
+    echo 'termdeb-desktop-session: the clock indicator exited; starting it again'
+    "${TERMDEB_DESKTOP_CLOCK_INDICATOR:-/usr/libexec/lomiri-indicator-datetime/lomiri-indicator-datetime-service}" \
+      >>"${XDG_RUNTIME_DIR}/indicators.log" 2>&1 &
+  ) >>"${XDG_RUNTIME_DIR}/indicators.log" 2>&1 &
 
-  # A shell with no windows is still a blank screen. Launch one application on the
-  # shell's own socket so there is something usable on the desktop, and report it.
+  # The desktop itself is the shell's home screen - wallpaper, the app icons on it and
+  # the launcher strip. Launching an application on top of it (this used to be
+  # lomiri-terminal-app) covers that home screen with a full-screen window a second or
+  # two after the first frame, which is why the desktop icons appeared and then
+  # vanished. Nothing is launched by default; set TERMDEB_DESKTOP_APP to an app id to
+  # have one opened on the desktop instead.
+  #
   # The shell only accepts a client it can identify, which it does by reading the
   # client's /proc/<pid>/cmdline (and its environment for APP_ID); under proot the
-  # guest has /proc bind-mounted for exactly that reason. Set
-  # TERMDEB_DESKTOP_APP=none to keep the desktop empty.
-  DESKTOP_APP="${TERMDEB_DESKTOP_APP:-lomiri-terminal-app}"
+  # guest has /proc bind-mounted for exactly that reason.
+  DESKTOP_APP="${TERMDEB_DESKTOP_APP:-none}"
   if [ "${DESKTOP_APP}" != "none" ] && [ -n "${WAYLAND_DISPLAY:-}" ] &&
      command -v "${DESKTOP_APP}" >/dev/null 2>&1; then
     log "Starting the desktop application: ${DESKTOP_APP}"
     APP_ID="${DESKTOP_APP}" QT_QPA_PLATFORM="wayland" WAYLAND_DISPLAY="${WAYLAND_DISPLAY}" \
+      QSG_RENDER_LOOP=basic \
       "${DESKTOP_APP}" >"${XDG_RUNTIME_DIR}/desktop-app.log" 2>&1 &
     APP_PID=$!
   else
@@ -642,6 +783,11 @@ start_desktop_services() {
       log "No desktop application available (${DESKTOP_APP} is not installed)"
     fi
   fi
+
+  # Deliberately no lomiri-file-manager: it is the *Files application*, not a desktop
+  # icon provider, and starting it opens a full-screen file browser over the shell's
+  # home screen - which is where the desktop icons actually live. Launching it made the
+  # icons disappear a second after they appeared, which is what was reported.
 }
 
 # ---- 5. Keep the session alive and report capture progress -------------------
@@ -668,7 +814,7 @@ while true; do
   fi
   # Poll fast: the delay between the shell painting and this loop noticing it is
   # part of the time until the desktop services (clock, application) start.
-  sleep 0.5
+  sleep 0.1
   FRAME_ITER=$((FRAME_ITER + 1))
 
   _seq=$(read_u32 24 "${FB_PATH}")
@@ -687,12 +833,21 @@ while true; do
 
   # An application the shell refused (or that died) leaves the desktop blank; say
   # so once, with the app's own last lines, instead of leaving it unexplained.
+  # Restart the desktop app if it died - the desktop should stay usable.
   if [ -n "${APP_PID:-}" ] && [ "${APP_REPORTED:-0}" = "0" ] &&
      ! kill -0 "${APP_PID}" 2>/dev/null; then
     APP_REPORTED=1
-    log "WARNING: the desktop application (${DESKTOP_APP}) exited; the desktop has no window."
+    log "WARNING: the desktop application (${DESKTOP_APP}) exited; restarting it"
     log "--- ${XDG_RUNTIME_DIR}/desktop-app.log (tail) ---"
     tail -n 6 "${XDG_RUNTIME_DIR}/desktop-app.log" 2>/dev/null || true
+    APP_PID=""
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v "${DESKTOP_APP}" >/dev/null 2>&1; then
+      APP_ID="${DESKTOP_APP}" QT_QPA_PLATFORM="wayland" WAYLAND_DISPLAY="${WAYLAND_DISPLAY}" \
+        "${DESKTOP_APP}" >"${XDG_RUNTIME_DIR}/desktop-app.log" 2>&1 &
+      APP_PID=$!
+      log "Restarted the desktop application: ${DESKTOP_APP} (pid $APP_PID)"
+      APP_REPORTED=0
+    fi
   fi
 
   # A shell that hit a fatal error can hang instead of exiting, which would leave

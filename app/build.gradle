@@ -320,4 +320,14 @@ afterEvaluate {
         .configureEach { task ->
             task.dependsOn(':termdeb-assets:prepareTermDebAssets')
         }
+
+    // Stage the Lomiri desktop overlay (host entry point + guest session script) before
+    // assets are merged, for every variant. Without this a build packs whatever copy was
+    // last staged by hand, so changes to termdeb-assets/config/termdeb-desktop-session
+    // never reach the device - a guest-session fix can sit in the tree while the APK
+    // still ships the old script. The task only copies two small files, so it is cheap.
+    tasks.matching { it.name.startsWith('merge') && it.name.endsWith('Assets') }
+        .configureEach { task ->
+            task.dependsOn(':termdeb-assets:prepareTermDebDesktopAssets')
+        }
 }
