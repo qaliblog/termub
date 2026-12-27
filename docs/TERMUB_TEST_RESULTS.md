@@ -18,7 +18,7 @@ Host: Linux x86_64, Android SDK at `/home/qali/Android/Sdk` (platforms 34/36, bu
 | APK signature check | PASS (debug cert) | `apksigner verify` succeeds with the project debug/test certificate. |
 | Rootfs entry in APK | PASS | APK contains `assets/termub-runtime/ubuntu/ubuntu-2604-arm64.tar` (AGP decompresses `.tar.gz` assets to `.tar`). Decompressed SHA-256 `86071b226856ed1f1dbff8620adcf92b9bf1f1c87149a5085705a62c682c95df`; matches `gunzip -c ubuntu-base-26.04.1-base-arm64.tar.gz`. |
 | APK runtime assets | PASS (with notes) | Contains `proot`, `box64`, rebuilt Box64 layer helpers, `box64-libs.tar.gz`, guest `adb`, TermUB config scripts, desktop overlay scripts, and the Ubuntu 26.04.1 rootfs. |
-| Unit tests | See below | `:app:testDebugUnitTest` result recorded below. |
+| Unit tests | BLOCKED (network) | `:app:testDebugUnitTest` could not resolve `org.robolectric:nativeruntime-dist-compat:1.0.0` from Maven Central: the first attempt timed out while downloading the 154 MB jar, and the retry received HTTP 429 (Too Many Requests). No test logic ran; this is an environment network failure, not a test assertion failure. |
 
 ## Produced APK
 
