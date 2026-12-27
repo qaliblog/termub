@@ -82,13 +82,13 @@ public class AdbKeyPairTest {
     @Test
     public void testPubkeyLineFormat() throws Exception {
         AdbKeyPair pair = generate();
-        String line = pair.getAndroidPubkeyLine("termdeb");
+        String line = pair.getAndroidPubkeyLine("termub");
         // AOSP wire format (rsa_2048_key.cpp CalculatePublicKey + auth.cpp
         // send_auth_publickey): "<base64> <user@host>\0" — base64 FIRST,
         // single space, NUL-terminated, no trailing space.
         assertTrue("line must start with the base64 key",
             !line.startsWith(" ") && Character.isLetterOrDigit(line.charAt(0)));
-        assertTrue("line must end with \"termdeb\\0\"", line.endsWith("termdeb\0"));
+        assertTrue("line must end with \"termub\\0\"", line.endsWith("termub\0"));
         int sp = line.indexOf(' ');
         assertTrue("exactly one separating space", sp > 0
             && line.indexOf(' ', sp + 1) < 0);

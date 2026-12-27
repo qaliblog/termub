@@ -34,7 +34,7 @@ import java.util.concurrent.TimeUnit;
  */
 final class PackageInstallerBridge {
 
-    private static final String LOG_TAG = TermdebAdbBridge.LOG_TAG;
+    private static final String LOG_TAG = TermubAdbBridge.LOG_TAG;
     private static final String ACTION_INSTALL_STATUS = "com.termux.app.adb.INSTALL_STATUS";
     /** Real install-commit waits for the user; bound the wait generously. */
     private static final long COMMIT_TIMEOUT_SECONDS = 600;
@@ -44,7 +44,7 @@ final class PackageInstallerBridge {
     private PackageInstallerBridge() {
     }
 
-    /** Called once by TermdebAdbBridge with the application context. */
+    /** Called once by TermubAdbBridge with the application context. */
     static void init(Context context) {
         sContext = context.getApplicationContext();
     }

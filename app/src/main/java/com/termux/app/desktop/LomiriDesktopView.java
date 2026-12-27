@@ -22,7 +22,7 @@ import java.util.List;
 /**
  * Hosts the Lomiri desktop surface.
  *
- * <p>Presents frames produced by the Mir compositor (running inside the Debian trixie
+ * <p>Presents frames produced by the Mir compositor (running inside the Ubuntu 26.04 LTS
  * guest) onto this Android surface, and forwards touch input back to the guest bridge.
  * The compositor keeps its own device-independent coordinate space (the shared
  * framebuffer), so pointer coordinates are translated from view space to frame space
@@ -139,11 +139,11 @@ public final class LomiriDesktopView extends View {
     private PointerMode mPointerMode = PointerMode.TOUCH;
 
     /**
-     * Settings live in the app's SharedPreferences, not in the guest: the Debian rootfs is
+     * Settings live in the app's SharedPreferences, not in the guest: the Ubuntu rootfs is
      * replaced wholesale when the runtime is reinstalled, and the pointer mode and desktop size
      * must survive that (and an APK update) instead of snapping back to the defaults.
      */
-    private static final String DESKTOP_PREFS = "termdeb-desktop";
+    private static final String DESKTOP_PREFS = "termub-desktop";
     private static final String PREF_POINTER_MODE = "pointer_mode";
 
     /** What the finger that is currently down is operating. */
@@ -288,7 +288,7 @@ public final class LomiriDesktopView extends View {
 
     private void startRenderThread() {
         if (mRenderThread != null) return;
-        Thread thread = new Thread(this::renderLoop, "termdeb-desktop-render");
+        Thread thread = new Thread(this::renderLoop, "termub-desktop-render");
         mRenderThread = thread;
         thread.start();
     }
@@ -515,13 +515,13 @@ public final class LomiriDesktopView extends View {
                                      float maxWidth) {
         List<String> lines = new ArrayList<>();
         if (state == LomiriDesktopDisplay.STATE_ERROR) {
-            lines.add("TermDeb desktop: the guest display bridge failed.");
+            lines.add("TermUB desktop: the guest display bridge failed.");
             lines.addAll(wrap(display.getProducerReason(), maxWidth));
             lines.add("Details are in the desktop session log and runtime/bridge.log.");
             return lines;
         }
         if (state == LomiriDesktopDisplay.STATE_STALLED) {
-            lines.add("TermDeb desktop: the compositor is not producing frames.");
+            lines.add("TermUB desktop: the compositor is not producing frames.");
             lines.addAll(wrap(display.getProducerReason(), maxWidth));
             lines.add("Details are in the desktop session log and runtime/bridge.log.");
             return lines;

@@ -35,16 +35,16 @@ jobs:
           # preparation, so source changes ship in the APK without a manual
           # prebuilt refresh:
           #   1. the guest ADB client (app/src/main/cpp/adb/adb_client.c, installed
-          #      into the Debian rootfs as /usr/bin/adb)
-          #   2. the Box64 transparent layer helpers (termdeb-x86_64-launcher /
-          #      termdeb-scan64 / termdeb-wrapd), which embed the app package,
-          #      the files/debian-root guest path and the termdeb-* tool names.
+          #      into the Ubuntu rootfs as /usr/bin/adb)
+          #   2. the Box64 transparent layer helpers (termub-x86_64-launcher /
+          #      termub-scan64 / termub-wrapd), which embed the app package,
+          #      the files/ubuntu-root guest path and the termub-* tool names.
           if ls "$ANDROID_HOME"/ndk/*/ndk-build >/dev/null 2>&1; then
             echo "NDK already installed: $(ls -1d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)"
           else
-            echo "No NDK found; installing ndk;27.0.12077973"
+            echo "No NDK found; installing ndk;29.0.14206865"
             yes | "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null 2>&1 || true
-            "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager --install "ndk;27.0.12077973" >/tmp/sdkmanager-ndk.log 2>&1 || {
+            "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager --install "ndk;29.0.14206865" >/tmp/sdkmanager-ndk.log 2>&1 || {
               echo "sdkmanager NDK install failed:";
               tail -30 /tmp/sdkmanager-ndk.log;
               exit 1;
@@ -52,15 +52,15 @@ jobs:
             echo "Installed: $(ls -1d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)"
           fi
 
-      - name: Cache TermDeb assets
+      - name: Cache TermUB assets
         uses: actions/cache@v4
         with:
           path: |
-            build/termdeb-assets
-            app/src/main/assets/termdeb-runtime
-          key: termdeb-assets-${{ runner.os }}-${{ hashFiles('termdeb-assets/manifest.json') }}
+            build/termub-assets
+            app/src/main/assets/termub-runtime
+          key: termub-assets-${{ runner.os }}-${{ hashFiles('termub-assets/manifest.json') }}
           restore-keys: |
-            termdeb-assets-${{ runner.os }}-
+            termub-assets-${{ runner.os }}-
 
       - name: Setup QEMU for ARM64 emulation
         shell: bash {0}
@@ -69,10 +69,10 @@ jobs:
           echo "  QEMU ARM64 Setup (optional, for rootfs provisioning)"
           echo "========================================="
           echo ""
-          echo "QEMU is ONLY used during build to pre-provision the Debian ARM64"
+          echo "QEMU is ONLY used during build to pre-provision the Ubuntu ARM64"
           echo "rootfs with systemd, dbus, ca-certificates, and locales."
           echo ""
-          echo "The TermDeb app itself uses Box64 (not QEMU) for x86_64 emulation"
+          echo "The TermUB app itself uses Box64 (not QEMU) for x86_64 emulation"
           echo "at runtime. QEMU is purely a build-time dependency for rootfs setup."
           echo ""
           if ! docker run --privileged --rm --pull=always tonistiigi/binfmt --install arm64 2>/dev/null; then
@@ -83,18 +83,18 @@ jobs:
           echo "QEMU setup complete."
           echo ""
 
-      - name: Prepare TermDeb assets
+      - name: Prepare TermUB assets
         shell: bash {0}
         run: |
           echo "========================================="
-          echo "  TermDeb Asset Preparation"
+          echo "  TermUB Asset Preparation"
           echo "========================================="
           echo ""
           echo "Assets:"
           echo "  - proot-distro: downloading from GitHub"
-          echo "  - proot: Termux proot binary + runtime libs (required for the Debian launch)"
-          echo "  - Debian 13 (trixie): downloading official Debian trixie rootfs"
-          echo "  - Debian 13 (trixie): PRE-PROVISIONING (systemd, dbus, ca-certificates, locales)"
+          echo "  - proot: Termux proot binary + runtime libs (required for the Ubuntu launch)"
+          echo "  - Ubuntu 26.04 LTS (Resolute Raccoon): downloading official Ubuntu 26.04 LTS rootfs"
+          echo "  - Ubuntu 26.04 LTS (Resolute Raccoon): PRE-PROVISIONING (systemd, dbus, ca-certificates, locales)"
           echo "  - Box64: committed patched ARM64 binary; transparent layer built from source with the NDK"
           echo ""
 
@@ -103,20 +103,20 @@ jobs:
           echo ""
 
           # Run asset preparation with fallback
-          ./gradlew prepareTermDebAssets -PprovisionRootfs=true --info || {
+          ./gradlew prepareTermUBAssets -PprovisionRootfs=true --info || {
             echo ""
-            echo "WARNING: prepareTermDebAssets failed, continuing with available assets..."
+            echo "WARNING: prepareTermUBAssets failed, continuing with available assets..."
           }
 
-      - name: Verify TermDeb assets
+      - name: Verify TermUB assets
         shell: bash {0}
         run: |
           echo "========================================="
-          echo "  TermDeb Asset Verification"
+          echo "  TermUB Asset Verification"
           echo "========================================="
           echo ""
 
-          ASSETS_DIR="app/src/main/assets/termdeb-runtime"
+          ASSETS_DIR="app/src/main/assets/termub-runtime"
           ERRORS=0
 
           # Check Bootstrap (handled by :app downloadBootstraps during assembleRelease)
@@ -140,24 +140,24 @@ jobs:
             ERRORS=$((ERRORS + 1))
           fi
 
-          # Check Debian rootfs (accepts .tar.gz or .tar.xz)
-          DEBIAN_FILE=$(ls $ASSETS_DIR/debian/debian-trixie-arm64.tar.* 2>/dev/null | head -1)
-          if [ -n "$DEBIAN_FILE" ]; then
-            DEBIAN_SIZE=$(du -h "$DEBIAN_FILE" 2>/dev/null | cut -f1)
-            echo "  Debian ARM64: PASS ($DEBIAN_SIZE)"
+          # Check Ubuntu rootfs (accepts .tar.gz or .tar.xz)
+          UBUNTU_FILE=$(ls $ASSETS_DIR/ubuntu/ubuntu-2604-arm64.tar.* 2>/dev/null | head -1)
+          if [ -n "$UBUNTU_FILE" ]; then
+            UBUNTU_SIZE=$(du -h "$UBUNTU_FILE" 2>/dev/null | cut -f1)
+            echo "  Ubuntu ARM64: PASS ($UBUNTU_SIZE)"
           else
-            echo "  Debian ARM64: FAIL (missing)"
+            echo "  Ubuntu ARM64: FAIL (missing)"
             ERRORS=$((ERRORS + 1))
           fi
 
           # Check proot (REQUIRED). The Termux bootstrap ships NO proot, and the generated
-          # termdeb-debian script execs $PREFIX/bin/proot to launch Debian, so a missing
-          # proot produces an APK whose terminal cannot start Debian at all. This check is
+          # termub-ubuntu script execs $PREFIX/bin/proot to launch Ubuntu, so a missing
+          # proot produces an APK whose terminal cannot start Ubuntu at all. This check is
           # what catches a stale/404 package URL instead of silently shipping a broken APK.
           if [ -f "$ASSETS_DIR/proot/bin/proot" ] && [ -f "$ASSETS_DIR/proot/lib/libandroid-shmem.so" ] && [ -f "$ASSETS_DIR/proot/lib/libtalloc.so.2" ]; then
             echo "  proot:         PASS ($(file $ASSETS_DIR/proot/bin/proot 2>/dev/null | grep -o 'ELF 64-bit.*' | head -1))"
           else
-            echo "  proot:         FAIL (missing - Debian cannot start without the bundled proot)"
+            echo "  proot:         FAIL (missing - Ubuntu cannot start without the bundled proot)"
             ERRORS=$((ERRORS + 1))
           fi
 
@@ -186,11 +186,11 @@ jobs:
             fi
 
             # Check Box64 transparent layer (on-disk x86_64 exec wrapping).
-            # termdeb-x86_64-launcher replaces every x86_64 ELF on disk, termdeb-scan64
-            # scans for x86_64 executables, termdeb-wrapd keeps the wrap table fresh so
+            # termub-x86_64-launcher replaces every x86_64 ELF on disk, termub-scan64
+            # scans for x86_64 executables, termub-wrapd keeps the wrap table fresh so
             # binaries spawned by subprocesses (e.g. aapt2 under gradlew) get wrapped too.
             # These replaced the legacy libbox64auto.so LD_PRELOAD interposer.
-            for LAYER_BIN in termdeb-x86_64-launcher termdeb-scan64 termdeb-wrapd; do
+            for LAYER_BIN in termub-x86_64-launcher termub-scan64 termub-wrapd; do
               LAYER_PATH="$ASSETS_DIR/box64/$LAYER_BIN"
               if [ -f "$LAYER_PATH" ]; then
                 LAYER_TYPE=$(file "$LAYER_PATH" 2>/dev/null)
@@ -238,7 +238,7 @@ jobs:
             fi
 
             # Check Box64 transparent layer
-            for LAYER_BIN in termdeb-x86_64-launcher termdeb-scan64 termdeb-wrapd; do
+            for LAYER_BIN in termub-x86_64-launcher termub-scan64 termub-wrapd; do
               LAYER_PATH="$ASSETS_DIR/box64/$LAYER_BIN"
               if [ -f "$LAYER_PATH" ]; then
                 LAYER_TYPE=$(file "$LAYER_PATH" 2>/dev/null)
@@ -276,19 +276,21 @@ jobs:
             fi
           fi
 
-          # Reject Box64 layer helpers that still embed the pre-rename identity
-          # or rootfs path. This catches a committed prebuilt being used as a
-          # fallback after the source build failed: such a helper would point at
-          # com.qali.termbox / files/ubuntu-root and silently break x86_64 exec.
+          # Reject Box64 layer helpers that still embed an old identity or old
+          # rootfs path. This catches a committed prebuilt being used as a
+          # fallback after the source build failed.
           if [ -d "$ASSETS_DIR/box64" ]; then
-            for LAYER_BIN in termdeb-x86_64-launcher termdeb-scan64 termdeb-wrapd; do
+            for LAYER_BIN in termub-x86_64-launcher termub-scan64 termub-wrapd; do
               LAYER_PATH="$ASSETS_DIR/box64/$LAYER_BIN"
               [ -f "$LAYER_PATH" ] || continue
-              if strings "$LAYER_PATH" 2>/dev/null | grep -qE 'com\.qali\.termbox|ubuntu-root'; then
-                echo "  $LAYER_BIN: FAIL (stale identity/rootfs strings embedded - rebuild from source)"
+              if strings "$LAYER_PATH" 2>/dev/null | grep -qE 'com\.qali\.termdeb|com\.qali\.termbox|files/debian-root|termdeb-'; then
+                echo "  $LAYER_BIN: FAIL (stale TermDeb identity/rootfs strings embedded - rebuild from source)"
+                ERRORS=$((ERRORS + 1))
+              elif ! strings "$LAYER_PATH" 2>/dev/null | grep -qE 'termub-|files/ubuntu-root'; then
+                echo "  $LAYER_BIN: FAIL (missing TermUB launcher/rootfs strings)"
                 ERRORS=$((ERRORS + 1))
               else
-                echo "  $LAYER_BIN: identity/rootfs strings OK (com.qali.termdeb, files/debian-root)"
+                echo "  $LAYER_BIN: identity/rootfs strings OK (termub-*, files/ubuntu-root)"
               fi
             done
           fi
@@ -327,7 +329,7 @@ jobs:
 
           APK_DIR_PATH="./app/build/outputs/apk/release"
           APK_VERSION_TAG="$RELEASE_VERSION_NAME-${{ env.PACKAGE_VARIANT }}-github-release"
-          APK_BASENAME_PREFIX="termdeb_$APK_VERSION_TAG"
+          APK_BASENAME_PREFIX="termub_$APK_VERSION_TAG"
 
           echo "APK_DIR_PATH=$APK_DIR_PATH" >> $GITHUB_ENV
           echo "APK_VERSION_TAG=$APK_VERSION_TAG" >> $GITHUB_ENV
@@ -352,7 +354,7 @@ jobs:
       - name: Upload APKs
         uses: actions/upload-artifact@v6
         with:
-          name: termdeb-release-${{ env.PACKAGE_VARIANT }}
+          name: termub-release-${{ env.PACKAGE_VARIANT }}
           path: |
             ${{ env.APK_DIR_PATH }}/*.apk
             ${{ env.APK_DIR_PATH }}/output-metadata.json

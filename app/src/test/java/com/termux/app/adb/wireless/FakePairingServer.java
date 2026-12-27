@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge test support — fake Wireless Debugging pairing endpoint.
+ * TermUB ADB bridge test support — fake Wireless Debugging pairing endpoint.
  *
  * Implements the DEVICE side of the AOSP pairing protocol
  * (packages/modules/adb pairing_connection/pairing_server.cpp Role::Server)
@@ -62,7 +62,7 @@ public final class FakePairingServer {
         KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
         gen.initialize(2048);
         KeyPair kp = gen.generateKeyPair();
-        serverCert = MiniCert.generate("termdeb-fake-device",
+        serverCert = MiniCert.generate("termub-fake-device",
             (java.security.interfaces.RSAPublicKey) kp.getPublic(), kp.getPrivate());
         serverKey = kp.getPrivate();
 

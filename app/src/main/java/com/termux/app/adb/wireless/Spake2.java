@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — SPAKE2 for the Android 11+ Wireless Debugging pairing.
+ * TermUB ADB bridge — SPAKE2 for the Android 11+ Wireless Debugging pairing.
  *
  * AOSP's pairing_auth (packages/modules/adb/pairing_auth/pairing_auth.cpp)
  * delegates to BoringSSL's SPAKE2 (crypto/curve25519/spake25519.c) over the

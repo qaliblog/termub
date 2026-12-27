@@ -1,0 +1,114 @@
+#!/bin/bash
+# termub-desktop - Start the TermUB Lomiri desktop session
+#
+# Runs on the HOST (the Termux side of TermUB). It enters the packaged Ubuntu
+# 26.04 userspace with proot and starts the guest desktop session script
+# (termub-desktop-session), which brings up Mir + Lomiri and the display bridge.
+#
+# The Lomiri desktop is rendered from the Mir compositor inside the guest onto the
+# Android app surface through a local memory-mapped framebuffer. No VNC / remote
+# desktop is involved. See docs/lomiri-desktop-architecture.md.
+#
+# Copyright (c) TermUB Contributors
+# SPDX-License-Identifier: MIT
+
+TERMUB_PREFIX="${PREFIX:-/data/data/com.qali.termub/files/usr}"
+TERMUB_APP_DIR="${TERMUB_PREFIX%/files/usr}"
+TERMUB_HOME="${TERMUB_APP_DIR}/files/home"
+TERMUB_UROOT="${TERMUB_APP_DIR}/files/ubuntu-root"
+TERMUB_DESKTOP_DIR="${TERMUB_APP_DIR}/files/termub-desktop"
+PROOT="${TERMUB_PREFIX}/bin/proot"
+BOX64="${TERMUB_PREFIX}/bin/box64"
+
+# Every line is stamped with the seconds elapsed since this script started, so the
+# come-up can be read as a timeline (where the seconds go between "Entering Ubuntu"
+# and the first frame) instead of guessed from unordered timestamps.
+SESSION_T0_NS="$(date +%s%N)"
+log() {
+  local _now _elapsed
+  _now="$(date +%s%N)"
+  case "${_now}" in ""|*[!0-9]*) _now="${SESSION_T0_NS}" ;; esac
+  _elapsed=$(( (_now - SESSION_T0_NS) / 1000000 ))
+  printf 'TermUB desktop %s (+%d.%03ds): %s\n' "$(date '+%H:%M:%S.%3N')" \
+    "$((_elapsed / 1000))" "$((_elapsed % 1000))" "$*"
+}
+
+# The app starts this script as a Termux terminal session, whose output only ever
+# reaches the on-screen terminal buffer - nothing outside the app can read it, so a
+# session that dies leaves a black desktop and no evidence at all. host.log is that
+# evidence: what the session printed, and how it ended.
+HOST_LOG="${TERMUB_DESKTOP_DIR}/host.log"
+mkdir -p "${TERMUB_DESKTOP_DIR}" 2>/dev/null || true
+{
+  echo "==== termub-desktop $(date -u '+%Y-%m-%dT%H:%M:%SZ') pid=$$ ===="
+  echo "prefix=${TERMUB_PREFIX} home=${TERMUB_HOME} rootfs=${TERMUB_UROOT}"
+  echo "prefix_env=${PREFIX:-unset} proot_tmp=${PROOT_TMP_DIR:-unset} ld=${LD_LIBRARY_PATH:-unset}"
+} >>"${HOST_LOG}" 2>&1
+
+# Copy everything from here on into host.log (the desktop session output is otherwise
+# invisible outside the app).
+exec > >(tee -a "${HOST_LOG}") 2>&1
+
+# Other TermUB host scripts (termub-ubuntu.sh, termub-provision) set these
+# before running proot, because the bundled proot was built with the stock
+# com.termux prefix compiled in. The app's session environment provides them, but
+# the script must not depend on that: without PROOT_TMP_DIR proot falls back to
+# /data/data/com.termux/files/usr/tmp -> "can't create glue rootfs" -> the guest is
+# never entered.
+export PROOT_TMP_DIR="${PROOT_TMP_DIR:-${TERMUB_PREFIX}/tmp}"
+export PROOT_LOADER="${PROOT_LOADER:-${TERMUB_PREFIX}/libexec/proot/loader}"
+export PROOT_LOADER_32="${PROOT_LOADER_32:-${TERMUB_PREFIX}/libexec/proot/loader32}"
+mkdir -p "${PROOT_TMP_DIR}" 2>/dev/null || true
+
+# Already inside the guest? Then just run the session script directly.
+if [ -f /etc/os-release ] && [ "$(id -u 2>/dev/null)" = "0" ] && [ -x /usr/local/bin/termub-desktop-session ]; then
+  exec /usr/local/bin/termub-desktop-session
+fi
+
+if [ ! -d "${TERMUB_UROOT}" ] || [ ! -f "${TERMUB_UROOT}/etc/os-release" ]; then
+  log "Ubuntu rootfs not found at ${TERMUB_UROOT}."
+  log "Reinstall TermUB, or run 'termub-ubuntu' once to initialise the runtime."
+  exit 1
+fi
+
+if [ ! -x "${PROOT}" ]; then
+  log "proot binary not found at ${PROOT}; cannot start the desktop."
+  exit 1
+fi
+
+# The desktop bridge exchanges frames and input through this directory: the Android
+# app creates the shared framebuffer and the input socket here, and this directory is
+# bind-mounted into the guest. Create it eagerly so the guest never races the app.
+mkdir -p "${TERMUB_DESKTOP_DIR}" \
+         "${TERMUB_PREFIX}/tmp" \
+         "${TERMUB_PREFIX}/tmp/shm"
+
+log "Entering Ubuntu 26.04 LTS and starting the Lomiri desktop session..."
+
+# proot is run in the foreground rather than execed, so that its exit status can be
+# recorded: "the desktop is black" has to be distinguishable from "proot refused to
+# start" and "the guest session exited".
+"${PROOT}" \
+  --link2symlink --kill-on-exit --root-id --cwd=/root \
+  -b /dev -b /proc -b /sys \
+  -b "${TERMUB_HOME}:/root" \
+  -b "${TERMUB_HOME}/storage:/mnt/storage" \
+  -b "/storage/emulated/0:/sdcard" \
+  -b "${TERMUB_PREFIX}/tmp:/tmp" \
+  -b "${TERMUB_PREFIX}/tmp/shm:/dev/shm" \
+  -b "${TERMUB_DESKTOP_DIR}:/run/termub" \
+  -b "${BOX64}:/usr/local/bin/box64" \
+  -b "${TERMUB_PREFIX}/etc/resolv.conf:/etc/resolv.conf" \
+  -r "${TERMUB_UROOT}" \
+  /usr/bin/env -i \
+  HOME=/root USER=root TERM="${TERM:-xterm-256color}" \
+  LANG=en_US.UTF-8 \
+  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  TERMUB_DESKTOP_FB=/run/termub/fb.buf \
+  TERMUB_DESKTOP_INPUT_SOCKET=termub-desktop-input \
+  TERMUB_DESKTOP_WIDTH="${TERMUB_DESKTOP_WIDTH:-}" \
+  TERMUB_DESKTOP_HEIGHT="${TERMUB_DESKTOP_HEIGHT:-}" \
+  /usr/local/bin/termub-desktop-session
+PROOT_STATUS=$?
+log "The guest desktop session ended (proot exit status ${PROOT_STATUS})."
+exit "${PROOT_STATUS}"

@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — secret-hygiene tests for the Wireless Debugging path.
+ * TermUB ADB bridge — secret-hygiene tests for the Wireless Debugging path.
  *
  * Spec rule: pairing codes, private keys, session secrets and TLS material
  * must never appear in logs or user-visible messages. These tests execute

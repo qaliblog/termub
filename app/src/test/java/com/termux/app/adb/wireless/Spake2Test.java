@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — SPAKE2 unit tests.
+ * TermUB ADB bridge — SPAKE2 unit tests.
  *
  * The known-answer test pins the exact BoringSSL spake25519.c derivation:
  * fixed randomness -> fixed 32-byte messages and a fixed 64-byte shared key

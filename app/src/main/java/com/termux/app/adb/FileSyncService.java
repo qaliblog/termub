@@ -22,7 +22,7 @@ import java.nio.charset.StandardCharsets;
  * remain v1 (sendrecv_v2 is not advertised), which is the path the official
  * client exercises for years of releases.
  *
- * Paths are resolved through {@link TermdebAdbBridge.FileSyncPaths#resolve}
+ * Paths are resolved through {@link TermubAdbBridge.FileSyncPaths#resolve}
  * against the same filesystem the app can access: /sdcard is real shared
  * storage (subject to the app's own storage permissions), /data/local/tmp is
  * an app-owned scratch directory. No permission escalation: unmapped paths and
@@ -52,7 +52,7 @@ final class FileSyncService {
         return (a) | ((b) << 8) | ((c) << 16) | ((d) << 24);
     }
 
-    private static final String LOG_TAG = TermdebAdbBridge.LOG_TAG;
+    private static final String LOG_TAG = TermubAdbBridge.LOG_TAG;
 
     private FileSyncService() {
     }
@@ -94,7 +94,7 @@ final class FileSyncService {
             if (len > 0) readFully(in, payload, 0, len);
             String path = new String(payload, StandardCharsets.UTF_8);
 
-            TermdebAdbBridge.logDebug(LOG_TAG, "sync request id=" + idName(id) + " path='" + path
+            TermubAdbBridge.logDebug(LOG_TAG, "sync request id=" + idName(id) + " path='" + path
                 + "' len=" + len);
 
             if (id == ID_QUIT) return;
@@ -111,7 +111,7 @@ final class FileSyncService {
     /** STAT: v1 16-byte struct (id,mode,size,mtime) or v2 65-byte struct. */
     private static void handleStat(OutputStream out, String path, int reqId) throws IOException {
         boolean v2 = (reqId == ID_STAT_V2 || reqId == ID_LSTAT_V2);
-        TermdebAdbBridge.FileSyncPaths paths = TermdebAdbBridge.syncPaths();
+        TermubAdbBridge.FileSyncPaths paths = TermubAdbBridge.syncPaths();
         File f = paths != null ? paths.resolve(path) : null;
 
         int mode = 0;
@@ -194,7 +194,7 @@ final class FileSyncService {
      */
     private static void handleList(OutputStream out, String path, int reqId) throws IOException {
         boolean v2 = (reqId == ID_LIST_V2);
-        TermdebAdbBridge.FileSyncPaths paths = TermdebAdbBridge.syncPaths();
+        TermubAdbBridge.FileSyncPaths paths = TermubAdbBridge.syncPaths();
         File dir = paths != null ? paths.resolve(path) : null;
         File[] entries = dir == null ? null : dir.listFiles();
         if (entries == null) {
@@ -202,7 +202,7 @@ final class FileSyncService {
             // a per-entry lstat fails; it never sends a FAIL frame here. That
             // matters because the client reads sizeof(sync_dent_vN) bytes and
             // only then looks at the id, so a short reply would block it.
-            TermdebAdbBridge.logWarn(LOG_TAG,
+            TermubAdbBridge.logWarn(LOG_TAG,
                 "sync ls: cannot list '" + path + "' (treating as empty)");
             entries = new File[0];
         }
@@ -278,7 +278,7 @@ final class FileSyncService {
         boolean wantsDir = path.endsWith("/");
         if (wantsDir) path = path.substring(0, path.length() - 1);
 
-        TermdebAdbBridge.FileSyncPaths paths = TermdebAdbBridge.syncPaths();
+        TermubAdbBridge.FileSyncPaths paths = TermubAdbBridge.syncPaths();
         File f = paths != null ? paths.resolve(path) : null;
         if (f == null) {
             drainSend(in);
@@ -344,7 +344,7 @@ final class FileSyncService {
 
     /** RECV: stream DATA chunks then DONE. */
     private static void handleRecv(OutputStream out, String path) throws IOException {
-        TermdebAdbBridge.FileSyncPaths paths = TermdebAdbBridge.syncPaths();
+        TermubAdbBridge.FileSyncPaths paths = TermubAdbBridge.syncPaths();
         File f = paths != null ? paths.resolve(path) : null;
         if (f == null) {
             writeFail(out, "Permission denied");

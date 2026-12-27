@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — transport selection helpers.
+ * TermUB ADB bridge — transport selection helpers.
  *
  * The bridge hosts a virtual device (emulator-5554) plus any number of real
  * network transports (`adb connect host:port`). Selection follows AOSP

@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge - PTY helper for the Java server (libadbpty.so).
+ * TermUB ADB bridge - PTY helper for the Java server (libadbpty.so).
  *
  * Mirrors the proven semantics of terminal-emulator's termux.c: open
  * /dev/ptmx, grantpt/unlockpt, fork, child becomes session leader with the

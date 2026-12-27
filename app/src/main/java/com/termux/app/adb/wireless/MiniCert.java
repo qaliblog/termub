@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — minimal self-signed X.509 v3 certificate builder.
+ * TermUB ADB bridge — minimal self-signed X.509 v3 certificate builder.
  *
  * AOSP's adb generates the Wireless Debugging TLS identity by self-signing a
  * certificate for the ADB RSA key (adb_wifi.cpp GenerateX509Certificate).

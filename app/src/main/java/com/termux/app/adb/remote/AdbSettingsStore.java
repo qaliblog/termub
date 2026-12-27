@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — settings persistence for network ADB transports.
+ * TermUB ADB bridge — settings persistence for network ADB transports.
  *
  * Stores ONLY non-sensitive configuration (the private key lives in
  * AdbKeyStore, never here): enabled, auto-reconnect, and the saved endpoint.
@@ -14,7 +14,7 @@ import android.content.SharedPreferences;
 /** Non-sensitive ADB connection settings (SharedPreferences-backed). */
 public final class AdbSettingsStore {
 
-    private static final String PREFS = "termdeb_adb_settings.xml";
+    private static final String PREFS = "termub_adb_settings.xml";
 
     /** SharedPreferences keys. */
     private static final String KEY_ENABLED = "adb_network_enabled";

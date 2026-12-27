@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — privileged Wireless Debugging enabler.
+ * TermUB ADB bridge — privileged Wireless Debugging enabler.
  *
  * Some devices (TV boxes, many OEM ROMs) grey out Developer options →
  * "Wireless debugging" unless Wi-Fi is connected, even though the feature
@@ -13,7 +13,7 @@
  * which merely flips the setting back off when a Wi-Fi disconnect is
  * BROADCAST — an idle radio never broadcasts one).
  *
- * TermDeb already declares WRITE_SECURE_SETTINGS (granted through adb or
+ * TermUB already declares WRITE_SECURE_SETTINGS (granted through adb or
  * root tooling, standard practice for automation apps). With that grant
  * it can set ADB_WIFI_ENABLED directly and read the resulting TLS port
  * from the persist.adb.tls_server.enable / service.adb.tls.port system
@@ -30,7 +30,7 @@ package com.termux.app.adb.wireless;
 import android.content.Context;
 import android.os.SystemClock;
 
-import com.termux.app.adb.TermdebAdbBridge;
+import com.termux.app.adb.TermubAdbBridge;
 
 /** WRITE_SECURE_SETTINGS-backed Wireless Debugging toggle (no Wi-Fi needed). */
 public final class WirelessDebuggingEnabler {
@@ -58,20 +58,20 @@ public final class WirelessDebuggingEnabler {
             android.provider.Settings.Global.putString(resolver, key, value);
             return true;
         } catch (SecurityException e) {
-            TermdebAdbBridge.logWarn(LOG_TAG,
+            TermubAdbBridge.logWarn(LOG_TAG,
                 "WRITE_SECURE_SETTINGS grant missing: " + e.getMessage());
             return false;
         } catch (Throwable t) {
-            TermdebAdbBridge.logWarn(LOG_TAG, "settings put failed: "
+            TermubAdbBridge.logWarn(LOG_TAG, "settings put failed: "
                 + t.getClass().getSimpleName());
             return false;
         }
     }
 
-    /** App context captured at TermdebAdbBridge.start (and settable in tests). */
+    /** App context captured at TermubAdbBridge.start (and settable in tests). */
     private static volatile Context sAppContext;
 
-    /** Initialize with the app context (called from TermdebAdbBridge.start). */
+    /** Initialize with the app context (called from TermubAdbBridge.start). */
     public static void init(Context context) {
         sAppContext = context.getApplicationContext();
     }
@@ -158,7 +158,7 @@ public final class WirelessDebuggingEnabler {
 
         int port = awaitTlsPort(portWaitMs);
         if (port > 0) {
-            TermdebAdbBridge.logInfo(LOG_TAG,
+            TermubAdbBridge.logInfo(LOG_TAG,
                 "Wireless Debugging enabled without Wi-Fi, tls port " + port);
             return "Wireless Debugging enabled (no Wi-Fi needed) — adbd TLS port "
                 + port;

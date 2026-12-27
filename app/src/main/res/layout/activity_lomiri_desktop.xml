@@ -7,7 +7,7 @@
         panel (the clock/indicators the Lomiri shell draws along the top edge of the
         desktop). The Terminal escape hatch sits at its right end.
   Middle: the Lomiri desktop surface (rendered from the Mir compositor running
-        inside the Debian trixie guest; see docs/lomiri-desktop-architecture.md).
+        inside the Ubuntu 26.04 LTS guest; see docs/lomiri-desktop-architecture.md).
         Its size is the size the guest renders at, so the desktop fills it exactly.
   Bottom: the existing Termux mini-keyboard, reused verbatim through
         @layout/view_terminal_toolbar_extra_keys and pinned to the bottom of the
@@ -31,7 +31,7 @@
             android:paddingBottom="0dp">
 
             <!-- Discreet escape hatch back to the classic terminal UI (keeps the original
-                 TermDeb functionality reachable from the desktop). It lives in the bar
+                 TermUB functionality reachable from the desktop). It lives in the bar
                  rather than floating over the desktop, so it never covers the shell's panel
                  or a window's title bar. -->
             <com.google.android.material.button.MaterialButton

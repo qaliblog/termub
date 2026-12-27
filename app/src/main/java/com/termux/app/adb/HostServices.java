@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — host services.
+ * TermUB ADB bridge — host services.
  *
  * Implements the AOSP host services used by an adb client talking to this
  * bridge (verified against AOSP docs/dev/services.md and commandline.cpp):
@@ -35,7 +35,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** AOSP-compatible host services layer for the TermDeb ADB bridge. */
+/** AOSP-compatible host services layer for the TermUB ADB bridge. */
 public final class HostServices {
 
     static final String SERIAL = "emulator-5554";
@@ -69,7 +69,7 @@ public final class HostServices {
     }
 
     private static void d(String svc, String msg) {
-        if (DEBUG) TermdebAdbBridge.logDebug("HostServices", svc + ": " + msg);
+        if (DEBUG) TermubAdbBridge.logDebug("HostServices", svc + ": " + msg);
     }
 
     private final DeviceServices mDeviceServices = new DeviceServices();
@@ -427,11 +427,11 @@ public final class HostServices {
                 return true;
             case "kill":
                 writeOkayPayload(out, "successfully kicked");
-                // Bring the server down; TermdebAdbBridge restarts it shortly,
+                // Bring the server down; TermubAdbBridge restarts it shortly,
                 // matching how a real `adb kill-server` is followed by a new
                 // daemon on the next client command.
                 SHUTDOWN.set(true);
-                TermdebAdbBridge.requestServerRestart();
+                TermubAdbBridge.requestServerRestart();
                 throw new ShutdownException();
             case "reconnect":
             case "reconnect-offline":
@@ -462,7 +462,7 @@ public final class HostServices {
                 return true;
             }
             case "get-product":
-                writeOkayPayload(out, "termdeb");
+                writeOkayPayload(out, "termub");
                 return true;
             case "wait-for-device":
             case "wait-for-any-device":

@@ -1,0 +1,194 @@
+#!/bin/bash
+# termub-ubuntu - Enter Ubuntu Linux (full userspace)
+#
+# Default login shell for TermUB terminal sessions. Launches a complete Ubuntu
+# ARM64 userspace with Box64 transparent x86_64 support. On first start it
+# provisions the guest (systemd, dbus, ca-certificates, locales) via apt. When
+# the device provides real root AND the kernel exposes the needed features it
+# runs Ubuntu as a native chroot with systemd as PID 1 (termub-native);
+# otherwise it falls back to proot mode (no root required).
+#
+# To exit Ubuntu and return to the native TermUB shell:  termub-host
+# Diagnostics (systemd feasibility, kernel features):    termub-syscheck
+#
+# Copyright (c) TermUB Contributors
+# SPDX-License-Identifier: MIT
+
+# NOTE: paths derive from $PREFIX instead of ${ANDROID_DATA:-...}: Android
+# always sets ANDROID_DATA=/data, so the fallback would never trigger and
+# paths would resolve under /data instead of the app's data directory.
+TERMUB_PREFIX="${PREFIX:-/data/data/com.qali.termub/files/usr}"
+TERMUB_APP_DIR="${TERMUB_PREFIX%/files/usr}"
+TERMUB_HOME="${TERMUB_APP_DIR}/files/home"
+TERMUB_UROOT="${TERMUB_APP_DIR}/files/ubuntu-root"
+PROOT="${TERMUB_PREFIX}/bin/proot"
+BOX64="${TERMUB_PREFIX}/bin/box64"
+
+# Already inside the Ubuntu guest (proot or native chroot)? Run a shell.
+if [ -f /etc/os-release ] && [ "$(id -u 2>/dev/null)" = "0" ]; then
+  exec /bin/bash --login
+fi
+
+# Check if Ubuntu rootfs exists
+if [ ! -d "${TERMUB_UROOT}" ] || [ ! -f "${TERMUB_UROOT}/etc/os-release" ]; then
+  echo "TermUB: Ubuntu rootfs not found at ${TERMUB_UROOT}"
+  echo "TermUB: Falling back to native TermUB shell."
+  exec "${TERMUB_PREFIX}/bin/bash" --login
+fi
+
+# First-start provisioning: install systemd, dbus, ca-certificates and locales
+# into the guest so the environment is a complete Ubuntu userspace. Idempotent
+# and resumable - termub-provision writes /etc/termub-provisioned in the guest
+# on success and is retried on the next session start until then. Skip with
+# TERMUB_SKIP_PROVISION=1.
+if [ "${TERMUB_SKIP_PROVISION:-0}" != "1" ] && [ ! -f "${TERMUB_UROOT}/etc/termub-provisioned" ]; then
+  echo "TermUB: Provisioning Ubuntu userspace (systemd, dbus, ca-certificates)..."
+  if [ -x "${TERMUB_PREFIX}/bin/termub-provision" ]; then
+    "${TERMUB_PREFIX}/bin/termub-provision"
+  fi
+fi
+
+# Export Box64 configuration
+# NOTE: STRONGMEM and BLEEDING_EDGE are deliberately NOT set: on-device
+# testing showed they hang some x86_64 binaries (e.g. Bun-compiled apps)
+# under the dynarec. The plain dynarec defaults run everything tested.
+export BOX64_DYNAREC=1
+export BOX64_DYNAREC_BIGBLOCK=1
+export BOX64_DYNAREC_SAFEFLAGS=1
+export BOX64_ENV=0
+export BOX64_NOBANNER=0
+
+# Native mode (systemd as PID 1) needs real root plus kernel features.
+# termub-native performs the capability checks, mounts and chroot+systemd
+# launch; it exits non-zero with diagnostics when the Android kernel cannot
+# support it, and we fall back to proot mode.
+# NOTE: real-root detection must NOT use `command -v su` - the Termux bootstrap
+# ships its own su script in $PREFIX/bin that grants no Android root.
+termub_has_root() {
+  [ "$(id -u)" = "0" ] && return 0
+  for p in /system/bin/su /system/xbin/su /sbin/su /vendor/bin/su /system/bin/magisk /data/adb/magisk/magisk /data/adb/ksu/bin/ksud; do
+    [ -x "$p" ] && return 0
+  done
+  return 1
+}
+if termub_has_root; then
+  if [ -x "${TERMUB_PREFIX}/bin/termub-native" ]; then
+    "${TERMUB_PREFIX}/bin/termub-native"
+    native_status=$?
+    if [ "${TERMUB_FORCE_NATIVE:-0}" = "1" ]; then
+      exit "$native_status"
+    fi
+    if [ "$native_status" -ne 0 ]; then
+      echo "TermUB: native (systemd) launch unavailable, falling back to proot mode."
+      echo "TermUB: run 'termub-syscheck' for systemd/kernel diagnostics."
+    fi
+  fi
+fi
+
+# Discover the Android SDK wherever it lives: termub-wrap64 locates it
+# regardless of the folder's name or location (env vars, any directory
+# containing build-tools, local.properties sdk.dir, /sdcard) - see
+# termub-wrap64 --print-sdk-roots. The roots are handed to the watcher below
+# so a freshly placed SDK gets real-time inotify coverage, not just the
+# periodic sweep.
+TERMUB_SDK_ROOTS=""
+if [ -x "${TERMUB_PREFIX}/bin/termub-wrap64" ]; then
+  TERMUB_SDK_ROOTS=$("${TERMUB_PREFIX}/bin/termub-wrap64" --print-sdk-roots 2>/dev/null | tr '\n' ' ')
+fi
+
+# Refresh the transparent Box64 layer (on the HOST, no proot/ptrace overhead):
+# wrap any x86_64 ELF executables under the home tree, /usr/local, /usr/bin,
+# the Gradle cache and the discovered SDK roots with ARM64 launchers so they
+# run through box64 - including as subprocesses of native ARM64 parents
+# (Gradle/JDK aapt2). Runs before the guest starts, so the environment is
+# always up to date on entry. (termub-wrap64 rediscovers the SDK itself.)
+if [ -x "${TERMUB_PREFIX}/bin/termub-wrap64" ] && [ -f "${TERMUB_UROOT}/etc/os-release" ]; then
+  "${TERMUB_PREFIX}/bin/termub-wrap64" >/dev/null 2>&1 || true
+fi
+
+# Continuous Box64 wrap watcher (termub-wrapd): keeps the transparent layer
+# up to date while the session runs. Gradle/AGP re-extracts x86_64 tools
+# (aapt2, zipalign) into fresh ~/.gradle/caches/<ver>/transforms directories
+# during a build - the one-shot wrap above cannot see those. The watcher uses
+# inotify to wrap any new x86_64 ELF executable the instant it is written or
+# moved in, BEFORE the ARM64 JVM can spawn it, plus a periodic full sweep.
+# Discovered SDK roots are passed as CLI args so they are watched in real
+# time too (any name, any location). Single-instance (flock), backgrounded,
+# logs to the TermUB tmp dir.
+# NOTE: this is optional - if it crashes, the session still works.
+if [ -x "${TERMUB_PREFIX}/bin/termub-wrapd" ] && [ -f "${TERMUB_UROOT}/etc/os-release" ]; then
+  # shellcheck disable=SC2086  # intentional word-splitting of SDK root list
+  nohup "${TERMUB_PREFIX}/bin/termub-wrapd" ${TERMUB_SDK_ROOTS} \
+    >"${TERMUB_PREFIX}/tmp/termub-wrapd.log" 2>&1 &
+  wrapd_pid=$!
+  # Detach from the watcher: if it dies, don't kill the session.
+  disown $wrapd_pid 2>/dev/null || true
+fi
+
+# Create bind sources
+mkdir -p "${TERMUB_HOME}/storage" "${TERMUB_PREFIX}/tmp" "${TERMUB_PREFIX}/tmp/shm"
+
+# Source user ~/.bashrc at shell startup. The guest runs bash as a login
+# shell, which reads ~/.profile (not ~/.bashrc) - and /root inside the guest
+# is bind-mounted from ${TERMUB_HOME}, which has no .profile. If the user
+# placed config in .bashrc (the conventional Ubuntu location) it
+# silently never ran. Create a .profile that sources .bashrc, matching
+# Ubuntu's default, but only if the user has not already provided their own
+# .profile or .bash_profile.
+if [ -f "${TERMUB_HOME}/.bashrc" ] && \
+   [ ! -f "${TERMUB_HOME}/.profile" ] && \
+   [ ! -f "${TERMUB_HOME}/.bash_profile" ]; then
+    cat > "${TERMUB_HOME}/.profile" <<'TERMUB_PROFILE_EOF'
+# ~/.profile: executed by login shells. Source ~/.bashrc so the user's
+# interactive shell config (aliases, functions, exports) is applied at shell
+# startup, matching Ubuntu's default ~/.profile behavior.
+if [ -n "$BASH_VERSION" ] && [ -f "$HOME/.bashrc" ]; then
+    . "$HOME/.bashrc"
+fi
+TERMUB_PROFILE_EOF
+fi
+
+# Launch Ubuntu with the bundled proot binary (no root required). proot-distro
+# is also bundled, but it is a Python program and the Termux bootstrap ships no
+# python3, so it cannot be used here - proot is the launch path.
+# The upstream Termux proot launch script can fail on non-TMUX installs when
+# $PREFIX/tmp is not writable (Android 11+ can restrict access to /data/data/com.termux
+# paths), yielding a cryptic "/bin/bash: No such file or directory" (exit 127).
+# If proot is missing or unusable, show a clear error and drop to the native shell.
+if [ ! -x "${PROOT}" ]; then
+  echo "TermUB: proot binary not found at ${PROOT}"
+  echo "TermUB: The Ubuntu environment cannot start without it."
+  echo "TermUB: Reinstall TermUB, or run 'termub-syscheck' for diagnostics."
+  echo "TermUB: Falling back to the native TermUB shell (Ubuntu features unavailable)."
+  exec "${TERMUB_PREFIX}/bin/bash" --login
+fi
+
+# Check if proot actually runs (some Android versions block it)
+if ! "${PROOT}" --help >/dev/null 2>&1; then
+  echo "TermUB: proot at ${PROOT} is present but not runnable (blocked by Android?)."
+  echo "TermUB: Falling back to the native TermUB shell (Ubuntu features unavailable)."
+  exec "${TERMUB_PREFIX}/bin/bash" --login
+fi
+
+# Launch Ubuntu via proot (no root required): complete Linux userspace with
+# /proc, /sys, /dev, /dev/pts, tmpfs-style /dev/shm, /run, /sdcard, storage,
+# DNS and Box64 all bound in. x86_64 binaries are routed through box64 by
+# termub-wrap64 (on-disk ARM64 launchers - see termub-wrap64), so no
+# LD_PRELOAD is needed and ARM64 processes are never touched.
+exec "${PROOT}" \
+  --link2symlink --kill-on-exit --root-id --cwd=/root \
+  -b /dev -b /proc -b /sys \
+  -b "${TERMUB_HOME}:/root" \
+  -b "${TERMUB_HOME}/storage:/mnt/storage" \
+  -b "/storage/emulated/0:/sdcard" \
+  -b "${TERMUB_PREFIX}/tmp:/tmp" \
+  -b "${TERMUB_PREFIX}/tmp/shm:/dev/shm" \
+  -b "${BOX64}:/usr/local/bin/box64" \
+  -b "${TERMUB_PREFIX}/etc/resolv.conf:/etc/resolv.conf" \
+  -r "${TERMUB_UROOT}" \
+  /usr/bin/env -i \
+  HOME=/root USER=root TERM="${TERM:-xterm-256color}" \
+  LANG=en_US.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  BOX64_LD_LIBRARY_PATH=/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib64:/usr/lib64 \
+  BOX64_DYNAREC=1 BOX64_DYNAREC_BIGBLOCK=1 BOX64_DYNAREC_SAFEFLAGS=1 \
+  /bin/bash --login

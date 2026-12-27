@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — device services over a REAL remote transport.
+ * TermUB ADB bridge — device services over a REAL remote transport.
  *
  * When the guest's `adb -s 192.168.x.x:5555 shell ...` targets a network
  * transport, the bridge acts as the smart-protocol server: it selects the

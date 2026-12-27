@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — pairing_auth AES-128 SPAKE2-keyed cipher tests.
+ * TermUB ADB bridge — pairing_auth AES-128 SPAKE2-keyed cipher tests.
  *
  * The known-answer test derives the GCM key exactly as AOSP's
  * pairing_auth.cpp does (HKDF-SHA256 with the fixed info string over the

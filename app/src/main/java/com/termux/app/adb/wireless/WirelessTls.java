@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — TLS plumbing for Android 11+ Wireless Debugging.
+ * TermUB ADB bridge — TLS plumbing for Android 11+ Wireless Debugging.
  *
  * Both the pairing connection and the secure ADB transport need:
  *  - a TLS 1.3-only SSLContext presenting our ADB RSA key + a self-signed
@@ -157,7 +157,7 @@ public final class WirelessTls {
                 .generatePublic(new RSAPublicKeySpec(
                     modulusExponent[0], modulusExponent[1]));
 
-            X509Certificate cert = MiniCert.generate("termdeb-adb", pub, priv);
+            X509Certificate cert = MiniCert.generate("termub-adb", pub, priv);
 
             if (!dir.isDirectory() && !dir.mkdirs()) {
                 throw new java.io.IOException("cannot create " + dir);
@@ -375,13 +375,13 @@ public final class WirelessTls {
         @Override
         public String chooseClientAlias(String[] keyType, java.security.Principal[] issuers,
                                         Socket socket) {
-            return "termdeb-adb";
+            return "termub-adb";
         }
 
         @Override
         public String chooseServerAlias(String keyType, java.security.Principal[] issuers,
                                         Socket socket) {
-            return "termdeb-adb";
+            return "termub-adb";
         }
 
         @Override
@@ -396,12 +396,12 @@ public final class WirelessTls {
 
         @Override
         public String[] getClientAliases(String keyType, java.security.Principal[] issuers) {
-            return new String[]{"termdeb-adb"};
+            return new String[]{"termub-adb"};
         }
 
         @Override
         public String[] getServerAliases(String keyType, java.security.Principal[] issuers) {
-            return new String[]{"termdeb-adb"};
+            return new String[]{"termub-adb"};
         }
     }
 

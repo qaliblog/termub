@@ -52,20 +52,20 @@ final class DeviceServices {
     }
 
     private static void d(String svc, String msg, String ctx) {
-        if (HostServices.isDebugEnabled()) TermdebAdbBridge.logDebug("DeviceServices", svc + ": " + msg + " ctx=" + ctx);
+        if (HostServices.isDebugEnabled()) TermubAdbBridge.logDebug("DeviceServices", svc + ": " + msg + " ctx=" + ctx);
     }
 
 
     /**
      * Payload for host:devices[-l] — the live device list: the bridge's own
-     * virtual device (always present, the TermDeb environment itself) plus
+     * virtual device (always present, the TermUB environment itself) plus
      * every currently-online network transport, mirroring what a workstation
      * adb server reports.
      */
     static String devicesList(boolean longForm) {
         StringBuilder sb = new StringBuilder();
         if (longForm) {
-            sb.append(SERIAL).append("\tdevice product:termdeb model:termdeb device:termdeb")
+            sb.append(SERIAL).append("\tdevice product:termub model:termub device:termub")
                 .append(" transport_id:1\n");
         } else {
             sb.append(SERIAL).append("\tdevice\n");
@@ -73,8 +73,8 @@ final class DeviceServices {
         for (RemoteDevice d : AdbTransportManager.devices()) {
             if (!d.isOnline()) continue;
             if (longForm) {
-                sb.append(d.getSerial()).append("\tdevice product:termdeb_bridge model:termdeb_bridge")
-                    .append(" device:termdeb_bridge transport_id:")
+                sb.append(d.getSerial()).append("\tdevice product:termub_bridge model:termub_bridge")
+                    .append(" device:termub_bridge transport_id:")
                     .append(TransportSelection.transportIdOf(d)).append('\n');
             } else {
                 sb.append(d.getSerial()).append("\tdevice\n");
@@ -85,8 +85,8 @@ final class DeviceServices {
         for (RemoteDevice d : com.termux.app.adb.wireless.WirelessTransportManager.devices()) {
             if (!d.isOnline()) continue;
             if (longForm) {
-                sb.append(d.getSerial()).append("\tdevice product:termdeb_bridge model:termdeb_bridge")
-                    .append(" device:termdeb_bridge transport_id:")
+                sb.append(d.getSerial()).append("\tdevice product:termub_bridge model:termub_bridge")
+                    .append(" device:termub_bridge transport_id:")
                     .append(TransportSelection.transportIdOf(d)).append('\n');
             } else {
                 sb.append(d.getSerial()).append("\tdevice\n");
@@ -292,7 +292,7 @@ final class DeviceServices {
         try {
             engine = runner.startPipe(command);
         } catch (IOException e) {
-            TermdebAdbBridge.logWarn(TermdebAdbBridge.LOG_TAG, "Pipe shell failed, falling back to PTY: " + e);
+            TermubAdbBridge.logWarn(TermubAdbBridge.LOG_TAG, "Pipe shell failed, falling back to PTY: " + e);
             runPtyShellFallback(runner, in, out, command, v2, term);
             return;
         }
@@ -427,7 +427,7 @@ final class DeviceServices {
         try {
             engine = runner.startExec(command);
         } catch (IOException e) {
-            TermdebAdbBridge.logWarn(TermdebAdbBridge.LOG_TAG, "Exec failed: " + e);
+            TermubAdbBridge.logWarn(TermubAdbBridge.LOG_TAG, "Exec failed: " + e);
             String msg = "Exec failed: " + e.getMessage();
             out.write(msg.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             out.flush();
@@ -543,7 +543,7 @@ final class DeviceServices {
     /**
      * tcp:PORT / local:... device service: connect and relay. The target is
      * resolved against the SELECTED transport: on the virtual device it is a
-     * loopback socket in the TermDeb network namespace; on a remote transport
+     * loopback socket in the TermUB network namespace; on a remote transport
      * the service string is forwarded to the remote adbd verbatim, which
      * connects on the REMOTE device.
      */
@@ -602,6 +602,6 @@ final class DeviceServices {
 
     /** Application context for Java-backed command emulation. */
     static Context appContext() {
-        return TermdebAdbBridge.appContext();
+        return TermubAdbBridge.appContext();
     }
 }

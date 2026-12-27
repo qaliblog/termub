@@ -1,32 +1,43 @@
-# TermDeb - Offline Linux Runtime for Android
+# TermUB - Offline Ubuntu Linux Runtime for Android
 
-> **Package:** `com.qali.termdeb` | **App Name:** `termdeb` | **Target:** ARM64 Android
+> **Package:** `com.qali.termub` | **App Name:** `termub` | **Target:** ARM64 Android
 
-TermDeb is a fully offline Linux runtime environment for Android, built on top of the [Termux](https://termux.dev) application. It bundles everything needed for offline operation:
+TermUB is an offline Linux runtime for Android built on [Termux](https://termux.dev). It runs a real Ubuntu 26.04.1 LTS (Resolute Raccoon) ARM64 userspace with proot, Box64, and an optional Lomiri/Mir desktop shown on a native Android surface (no VNC, no X11 desktop).
 
-- **Termux Bootstrap** - Core shell environment
-- **proot-distro** - Distribution management
-- **Debian 13 (trixie) ARM64 Rootfs** - Complete Debian trixie environment
-- **Box64** - Transparent x86_64 execution on ARM64
+- **Termux bootstrap** - terminal shell and Android UI (mini-keyboard kept).
+- **Ubuntu Base 26.04.1 LTS arm64** - official release tarball from `cdimage.ubuntu.com`, pinned by SHA-256. Guest APT uses the official `ports.ubuntu.com/ubuntu-ports` repository (suite `resolute`).
+- **Lomiri + Mir desktop variant** - installed from Ubuntu 26.04 native packages (`lomiri`, `lomiri-desktop-session`, `mir-demos`, platform modules) and presented through the TermUB shared-memory display bridge.
+- **Box64** - seamless x86_64 execution on ARM64.
+- **GPU** - the Android app probes its real EGL/GLES/Vulkan capabilities (`GpuProbe`), and the guest session probes its EGL renderer (`termub-egl-probe`). Hardware EGL is selected when the guest exposes a usable GPU; otherwise the session logs the llvmpipe fallback. The presentation view uses Android hardware-accelerated drawing. See [docs/TERMUB_ARCHITECTURE_AUDIT.md](docs/TERMUB_ARCHITECTURE_AUDIT.md).
 
-## Offline Build
+## Build
 
 ```bash
-# First build (downloads assets)
+# Debug APK (downloads the Ubuntu 26.04.1 rootfs and other assets)
+./gradlew :app:assembleDebug
+
+# Release APK
 ./gradlew assembleRelease
 
-# Subsequent offline builds (no network required)
-./gradlew assembleRelease -PtermdebOffline=true
+# Subsequent offline builds
+./gradlew assembleRelease -PtermubOffline=true
 
 # Prepare assets only
-./gradlew prepareTermDebAssets
-
-# Clean downloaded assets
-./gradlew cleanTermDebAssets
+./gradlew prepareTermUBAssets
 
 # Print build summary
-./gradlew termdebBuildSummary
+./gradlew termubBuildSummary
 ```
+
+The Lomiri desktop build normally runs in CI (`.github/workflows/lomiri_desktop_build.yml`). It needs Docker with ARM64 QEMU emulation to install the Lomiri/Mir payload and run the guest smoke test before the APK is packaged.
+
+## Documentation
+
+- [Architecture audit](docs/TERMUB_ARCHITECTURE_AUDIT.md)
+- [Ubuntu 26.04 (Resolute)](docs/UBUNTU_2604.md)
+- [Test results](docs/TERMUB_TEST_RESULTS.md)
+- [Lomiri desktop architecture](docs/lomiri-desktop-architecture.md)
+- [ADB bridge architecture](docs/adb-bridge-architecture.md)
 
 ---
 

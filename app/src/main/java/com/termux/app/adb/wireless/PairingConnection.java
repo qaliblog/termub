@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — Android 11+ Wireless Debugging pairing client.
+ * TermUB ADB bridge — Android 11+ Wireless Debugging pairing client.
  *
  * Implements the AOSP pairing protocol (packages/modules/adb/
  * pairing_connection/pairing_connection.cpp, Role::Client) over TLS 1.3:

@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — Android ADB public key format and RSA signing.
+ * TermUB ADB bridge — Android ADB public key format and RSA signing.
  *
  * ADB uses the Android ADB public key format: a 2048-bit RSAPublicKey struct
  * (Android-specific, LE fields: len, n0inv, n[64], rr[64], exponent),

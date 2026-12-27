@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — Wireless Debugging transport manager.
+ * TermUB ADB bridge — Wireless Debugging transport manager.
  *
  * Owns the Android 11+ Wireless Debugging side of the transport registry:
  *  - pair(host, pairingPort, code): the REAL SPAKE2+/TLS pairing exchange
@@ -18,7 +18,7 @@ package com.termux.app.adb.wireless;
 
 import android.content.Context;
 
-import com.termux.app.adb.TermdebAdbBridge;
+import com.termux.app.adb.TermubAdbBridge;
 import com.termux.app.adb.remote.AdbKeyPair;
 import com.termux.app.adb.remote.AdbKeyStore;
 import com.termux.app.adb.remote.RemoteDevice;
@@ -57,7 +57,7 @@ public final class WirelessTransportManager {
     private WirelessTransportManager() {
     }
 
-    /** Initialize with the app context (called from TermdebAdbBridge.start). */
+    /** Initialize with the app context (called from TermubAdbBridge.start). */
     public static void init(Context context) {
         sAppContext = context.getApplicationContext();
     }
@@ -91,7 +91,7 @@ public final class WirelessTransportManager {
         final int knownAdbPort = (adbPort > 0 && adbPort <= 65535) ? adbPort : 0;
         try {
             AdbKeyPair adbPair = AdbKeyStore.get(app);
-            String keyLine = adbPair.getAndroidPubkeyLine("termdeb");
+            String keyLine = adbPair.getAndroidPubkeyLine("termub");
 
             java.security.cert.X509Certificate cert = WirelessTls.identityCert(app);
             java.security.PrivateKey key = WirelessTls.identityKey(app);
@@ -102,17 +102,17 @@ public final class WirelessTransportManager {
 
             WirelessDeviceStore.get(app).put(result.deviceGuid, host, knownAdbPort,
                 "paired");
-            TermdebAdbBridge.logInfo(LOG_TAG, "paired with " + host + ":" + pairingPort
+            TermubAdbBridge.logInfo(LOG_TAG, "paired with " + host + ":" + pairingPort
                 + (knownAdbPort > 0 ? " (adb port " + knownAdbPort + ")" : "")
                 + " [guid=" + result.deviceGuid + "]");
             return "Successfully paired to " + host + ":" + pairingPort
                 + " [guid=" + result.deviceGuid + "]";
         } catch (PairingConnection.PairingException e) {
-            TermdebAdbBridge.logWarn(LOG_TAG, "pairing with " + host + ":" + pairingPort
+            TermubAdbBridge.logWarn(LOG_TAG, "pairing with " + host + ":" + pairingPort
                 + " failed: " + e.getMessage());
             return "Failed to pair to " + host + ":" + pairingPort + ": " + e.getMessage();
         } catch (Exception e) {
-            TermdebAdbBridge.logWarn(LOG_TAG, "pairing with " + host + ":" + pairingPort
+            TermubAdbBridge.logWarn(LOG_TAG, "pairing with " + host + ":" + pairingPort
                 + " failed: " + e.getClass().getSimpleName());
             return "Failed to pair to " + host + ":" + pairingPort
                 + ": " + e.getClass().getSimpleName();
@@ -277,13 +277,13 @@ public final class WirelessTransportManager {
             } else {
                 store.put("unknown-guid-" + host.replace(':', '_'), host, adbPort, "connected");
             }
-            TermdebAdbBridge.logInfo(LOG_TAG, "secure transport online: " + spec
+            TermubAdbBridge.logInfo(LOG_TAG, "secure transport online: " + spec
                 + " (" + device.getAuthState() + ")");
             return "connected to " + spec;
         } catch (IOException | RuntimeException
             | java.security.GeneralSecurityException e) {
             String reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-            TermdebAdbBridge.logWarn(LOG_TAG, "secure connect " + spec + " failed: " + reason);
+            TermubAdbBridge.logWarn(LOG_TAG, "secure connect " + spec + " failed: " + reason);
             closeQuietly(ssl);
             return "cannot connect to " + spec
                 + ": device does not speak Wireless Debugging (ADB TLS) protocol: " + reason;
@@ -436,7 +436,7 @@ public final class WirelessTransportManager {
         }
     }
 
-    /** Called from TermdebAdbBridge.start after the transport manager boots. */
+    /** Called from TermubAdbBridge.start after the transport manager boots. */
     public static void boot() {
         Context app = sAppContext;
         if (app == null) return;

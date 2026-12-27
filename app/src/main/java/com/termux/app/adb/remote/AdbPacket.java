@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — ADB packet framing (AOSP transport-local protocol).
+ * TermUB ADB bridge — ADB packet framing (AOSP transport-local protocol).
  *
  * Wire format (verified against AOSP packages/modules/adb, adb.h / types.h /
  * transport.cpp): 24-byte little-endian header followed by `data_len` bytes.

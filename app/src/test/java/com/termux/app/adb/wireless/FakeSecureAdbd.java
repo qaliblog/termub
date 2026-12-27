@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge test support — fake secure adbd (Wireless Debugging).
+ * TermUB ADB bridge test support — fake secure adbd (Wireless Debugging).
  *
  * The device side of the Android 11+ secure transport
  * (daemon/adb_wifi.cpp adbd_wifi_secure_connect): a TLS server that, after
@@ -56,7 +56,7 @@ public final class FakeSecureAdbd {
         KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
         gen.initialize(2048);
         KeyPair kp = gen.generateKeyPair();
-        serverCert = MiniCert.generate("termdeb-fake-adbd",
+        serverCert = MiniCert.generate("termub-fake-adbd",
             (java.security.interfaces.RSAPublicKey) kp.getPublic(), kp.getPrivate());
         serverKey = kp.getPrivate();
 
@@ -161,7 +161,7 @@ public final class FakeSecureAdbd {
                 return;
             }
             AdbPacket.of(AdbPacket.A_CNXN, AdbPacket.CONNECT_VERSION,
-                1 << 20, "device::ro.product.model=TermDebFake\0").writeTo(out);
+                1 << 20, "device::ro.product.model=TermUBFake\0").writeTo(out);
 
             int adbdId = 0x4321;
             while (true) {

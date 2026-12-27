@@ -1,1 +1,1 @@
-include ':app', ':termux-shared', ':terminal-emulator', ':terminal-view', ':termdeb-assets'
+include ':app', ':termux-shared', ':terminal-emulator', ':terminal-view', ':termub-assets'

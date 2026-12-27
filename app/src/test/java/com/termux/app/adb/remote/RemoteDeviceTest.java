@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — fake adbd integration test.
+ * TermUB ADB bridge — fake adbd integration test.
  *
  * A minimal in-process adbd (TCP server socket) implementing the same
  * protocol surface RemoteDevice uses: CNXN/AUTH handshake, OPEN/OKAY/WRTE/CLSE
@@ -180,7 +180,7 @@ public class RemoteDeviceTest {
                 java.nio.charset.StandardCharsets.UTF_8);
             // AOSP wire format: "<base64> <user@host>\0" — base64 FIRST.
             assertTrue("pubkey line must end with <user@host> and NUL: " + pubLine,
-                pubLine.endsWith("termdeb\0"));
+                pubLine.endsWith("termub\0"));
             int sp = pubLine.indexOf(' ');
             assertTrue(sp > 0);
             String b64 = pubLine.substring(0, sp);

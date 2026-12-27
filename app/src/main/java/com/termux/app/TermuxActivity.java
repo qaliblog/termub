@@ -225,7 +225,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         // other build variant and the original terminal build is unaffected.
         if (!getIntent().getBooleanExtra(EXTRA_FORCE_TERMINAL, false)
                 && TermuxInstaller.hasDesktopAssets(this)) {
-            Logger.logInfo(LOG_TAG, "TermDeb Lomiri desktop overlay present - launching desktop view");
+            Logger.logInfo(LOG_TAG, "TermUB Lomiri desktop overlay present - launching desktop view");
             startActivity(new Intent(this, LomiriDesktopActivity.class));
             finish();
             return;
@@ -415,8 +415,8 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mTermuxService.isTermuxSessionsEmpty()) {
             if (mIsVisible) {
                 TermuxInstaller.setupBootstrapIfNeeded(TermuxActivity.this, () -> {
-                    // After bootstrap is installed, also install TermDeb offline runtime
-                    // (Debian rootfs, proot-distro, Box64, etc.)
+                    // After bootstrap is installed, also install TermUB offline runtime
+                    // (Ubuntu rootfs, proot-distro, Box64, etc.)
                     Runnable launchSession = () -> {
                         if (mTermuxService == null) return; // Activity might have been destroyed.
                         try {
@@ -430,11 +430,11 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
                         }
                     };
 
-                    if (TermuxInstaller.hasTermDebAssets(TermuxActivity.this)) {
-                        Logger.logInfo(LOG_TAG, "TermDeb offline runtime assets found in APK, installing...");
-                        TermuxInstaller.installTermDebRuntime(TermuxActivity.this, launchSession);
+                    if (TermuxInstaller.hasTermUBAssets(TermuxActivity.this)) {
+                        Logger.logInfo(LOG_TAG, "TermUB offline runtime assets found in APK, installing...");
+                        TermuxInstaller.installTermUBRuntime(TermuxActivity.this, launchSession);
                     } else {
-                        Logger.logInfo(LOG_TAG, "No TermDeb offline runtime assets bundled, continuing with bootstrap only.");
+                        Logger.logInfo(LOG_TAG, "No TermUB offline runtime assets bundled, continuing with bootstrap only.");
                         launchSession.run();
                     }
                 });

@@ -93,7 +93,7 @@ public class TermuxSession {
         if (executionCommand.executable == null) {
             if (!executionCommand.isFailsafe) {
                 // Use the overridable login shell binaries list from the shell environment
-                // This allows TermDeb to prioritize termdeb-shell-wrapper for Debian auto-login
+                // This allows TermUB to prioritize termub-shell-wrapper for Ubuntu auto-login
                 String[] loginShellBinaries = shellEnvironmentClient.getLoginShellBinaries();
                 for (String shellBinary : loginShellBinaries) {
                     File shellFile = new File(defaultBinPath, shellBinary);

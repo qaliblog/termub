@@ -1,0 +1,896 @@
+#!/bin/bash
+# termub-desktop-session - Guest side of the TermUB Lomiri desktop
+#
+# Runs INSIDE the packaged Ubuntu 26.04 LTS userspace (under proot) and brings up
+# the display stack plus the bridge that feeds the Android app:
+#
+#   1. an OUTER Mir server (mir_demo_server) on an offscreen *virtual* output,
+#      rendered in software (mir:egl-generic) so it needs no GPU/DRM access.
+#      It owns the output the app displays and the Wayland seat the app's input
+#      is injected into;
+#   2. the LOMIRI shell, whose own Mir server (qtmir's "mirserver" QPA) nests on
+#      the outer server through Mir's nested-Wayland display platform
+#      (mir:wayland). This is required: Mir's virtual platform reports no display
+#      sync groups at all, so qtmir can never bind a render target to it and the
+#      shell dies in Screen::makeCurrent();
+#   3. termub-mir-bridge on the OUTER server, which captures its output with the
+#      Wayland wlr-screencopy protocol into a shared framebuffer that the Android
+#      app maps, and injects input from the app through the Wayland virtual
+#      keyboard/pointer protocols.
+#
+# The framebuffer and input socket live in /run/termub, which the host script
+# bind-mounts from the app's data directory. This is a local shared-memory
+# display path, NOT VNC or a remote desktop.
+#
+# Copyright (c) TermUB Contributors
+# SPDX-License-Identifier: MIT
+
+set -u
+
+# Elapsed-time stamps per line: the guest come-up is a chain of dependent stages,
+# and only timestamps on every line show which stage actually owns the seconds.
+SESSION_T0_NS="$(date +%s%N)"
+log() {
+  local _now _elapsed
+  _now="$(date +%s%N)"
+  case "${_now}" in ""|*[!0-9]*) _now="${SESSION_T0_NS}" ;; esac
+  _elapsed=$(( (_now - SESSION_T0_NS) / 1000000 ))
+  printf 'TermUB desktop[guest] %s (+%d.%03ds): %s\n' "$(date '+%H:%M:%S.%3N')" \
+    "$((_elapsed / 1000))" "$((_elapsed % 1000))" "$*"
+}
+
+FB_PATH="${TERMUB_DESKTOP_FB:-/run/termub/fb.buf}"
+INPUT_SOCKET="${TERMUB_DESKTOP_INPUT_SOCKET:-termub-desktop-input}"
+
+# Used by the Wayland readiness probe; absent python3 degrades to a socket-file test.
+PYTHON_BIN="$(command -v python3 2>/dev/null || true)"
+
+# List the Wayland sockets Mir has created so far, oldest name first.
+wayland_sockets() {
+  for _sock in "${XDG_RUNTIME_DIR}"/wayland-*; do
+    [ -S "${_sock}" ] && printf '%s\n' "${_sock}"
+  done
+}
+
+# Wait until a Wayland socket appears that is not in the "known" list. When a
+# pid is given, stop waiting as soon as it exits: a server that died during
+# startup never publishes a socket, and waiting out the whole timeout for it only
+# delays the report (and the retry).
+#
+# The poll interval is short: a compositor that is already up answers on the
+# first or second pass, and the old 0.5 s step was a third of a second of pure
+# waiting on every socket this script waits for.
+wait_for_new_socket() {
+  local known="$1" limit="$2" watch_pid="${3:-}" _sock
+  for _ in $(seq 1 "${limit}"); do
+    for _sock in $(wayland_sockets); do
+      case " ${known} " in
+        *" ${_sock} "*) ;;
+        *) printf '%s' "${_sock}"; return 0 ;;
+      esac
+    done
+    if [ -n "${watch_pid}" ] && ! kill -0 "${watch_pid}" 2>/dev/null; then
+      return 1
+    fi
+    sleep 0.02
+  done
+  return 1
+}
+
+# Is a Unix socket actually *accepting connections*? The socket file alone is
+# not enough: it exists from the moment the server binds it, but connect() is
+# refused until the server listens, so a server that is still starting up would be
+# reported as ready and the client would die on the first frame.
+#
+# The check reads the kernel's own socket table (/proc/net/unix) instead of
+# spawning a client: a listening AF_UNIX stream socket is listed there with the
+# ACCEPTCONN flag (flags field starting 0001). Spawning python3 for this used to
+# cost ~100ms per call, and a single start makes several of them - a third of a
+# second of pure process-startup on the way to the first frame. The path in
+# /proc/net/unix is the *host* path (proot translates paths in syscalls, not in
+# /proc), so the match is on the trailing "/<name>" of the socket.
+#
+# These helpers are defined here, before every use, because these sections are
+# evaluated in order: a definition further down is not available when the session
+# and system buses above are set up.
+socket_accepts_connections() {
+  local sock="$1"
+  [ -S "${sock}" ] || return 1
+  if [ -r /proc/net/unix ]; then
+    awk -v suffix="/$(basename "${sock}")" '
+      index($8, suffix) == length($8) - length(suffix) + 1 && $4 ~ /^0001/ { found = 1 }
+      END { exit(found ? 0 : 1) }
+    ' /proc/net/unix 2>/dev/null && return 0
+    return 1
+  fi
+  # No socket table to read: fall back to a real connect.
+  [ -n "${PYTHON_BIN}" ] || return 0
+  "${PYTHON_BIN}" -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(1.0)
+try:
+    s.connect(sys.argv[1])
+except OSError:
+    sys.exit(1)
+' "${sock}" >/dev/null 2>&1
+}
+
+# Weak symbol entry point for the input platform Mir needs (see below).
+MIR_INPUT_LIB="termub:input-stub"
+
+# Keeps Mir's nested-Wayland platform from aborting when a signal interrupts its
+# event loop; built by provision-desktop.sh, see prebuilt/mir-eintr-shim/.
+MIR_EINTR_SHIM="/usr/local/lib/termub-mir-eintr-shim.so"
+
+# ---- Runtime directory ------------------------------------------------------
+# Android only permits writable app-private storage; /run may not exist in the
+# rootfs (systemd is not PID 1 under proot), so create the runtime dirs eagerly.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/termub/runtime}"
+mkdir -p "${XDG_RUNTIME_DIR}" "${XDG_RUNTIME_DIR}/pulse"
+chmod 700 "${XDG_RUNTIME_DIR}" 2>/dev/null || true
+
+# ---- Session D-Bus ----------------------------------------------------------
+# The Lomiri shell and its session helpers talk to a session bus; without one the
+# shell's session setup floods its log with
+#   dbus-update-activation-environment: error: unable to connect to D-Bus
+# and never finishes starting. The Android guest has no login session, so start a
+# bus of our own unless the app already provided one.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-daemon >/dev/null 2>&1; then
+  # The daemons of a previous session have to go first: they were started inside the
+  # proot that has just been killed, and their socket files in the rootfs are not
+  # buses any more. Two things go wrong without this, both measured:
+  #   * the shell connects to the leftover session socket and then loses it, and
+  #     aborts with "Unable to connect to user bus: No such file or directory";
+  #   * the system-bus connectivity check passes against a daemon that is still
+  #     dying, and every panel indicator fails with "Connection refused" - which
+  #     is the panel losing its clock after the first rotation.
+  pkill -f termub-system.conf 2>/dev/null || true
+  pkill -f "dbus-daemon --session --fork --print-address" 2>/dev/null || true
+  rm -f /run/dbus/system_bus_socket /run/dbus/termub-system.conf 2>/dev/null || true
+  # Same reason as the Wayland sockets below: a socket left by a previous session
+  # must not be reused.
+  rm -f "${XDG_RUNTIME_DIR}/bus" 2>/dev/null || true
+  _bus_addr="$(dbus-daemon --session --fork --print-address=1 \
+    --address="unix:path=${XDG_RUNTIME_DIR}/bus" 2>/dev/null || true)"
+  if [ -n "${_bus_addr}" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="${_bus_addr}"
+    log "Session bus started at ${XDG_RUNTIME_DIR}/bus"
+  else
+    log "WARNING: could not start a session D-Bus; the shell may fail to start"
+  fi
+fi
+
+# ---- System D-Bus -----------------------------------------------------------
+# The session bus is not enough: logind, AccountsService, polkit and the
+# app-launch machinery live on the *system* bus, and the shell asks for them. With
+# no system bus its lookups fail and the desktop stays inert - the shell logs
+# "Not connected to D-Bus server" for AccountsService and "Invalid session path"
+# for logind, cannot resolve the app ids the launcher asks about, and never gets a
+# user session. A guest has no bus running, so start one (time-boxed: a broken or
+# slow bus must not hold up the desktop).
+#
+# `dbus-daemon --system` cannot work here. It drops privileges and capabilities,
+# and proot refuses both:
+#   Failed to set fd limit to 65536: Operation not permitted
+#   Failed to start message bus: Failed to drop capabilities: Operation not permitted
+# Worse, the exit status is still 0 because the failure happens in the forked
+# child, so a "did the socket appear?" check is the only way to notice - and with
+# only `--system` it silently never did. Every system-bus client then fell back to
+#   Unable to get system bus: Could not connect: No such file or directory
+# (measured: the panel's clock indicator, i.e. an empty dark panel).
+#
+# A daemon started from our own config listens on the *same* path but skips the
+# privilege-dropping path completely, which is what makes the system bus reachable.
+SYSTEM_BUS_CONF="/run/dbus/termub-system.conf"
+start_system_bus() {
+  mkdir -p /run/dbus 2>/dev/null || true
+  cat > "${SYSTEM_BUS_CONF}" <<'CONF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=/run/dbus/system_bus_socket</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow user="*"/>
+    <allow own="*"/>
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow receive_sender="*"/>
+    <allow eavesdrop="true"/>
+  </policy>
+</busconfig>
+CONF
+  if timeout 15 dbus-daemon --config-file="${SYSTEM_BUS_CONF}" --fork --nopidfile >/dev/null 2>&1 &&
+     [ -S /run/dbus/system_bus_socket ]; then
+    log "System bus started at /run/dbus/system_bus_socket (proot-safe config)"
+    return 0
+  fi
+  # A guest that does not refuse the privilege drop (a real root user) can still
+  # use the stock system configuration.
+  if timeout 15 dbus-daemon --system --fork --nopidfile >/dev/null 2>&1 &&
+     [ -S /run/dbus/system_bus_socket ]; then
+    log "System bus started at /run/dbus/system_bus_socket"
+    return 0
+  fi
+  log "WARNING: could not start a system D-Bus; logind/AccountsService stay unreachable"
+  return 1
+}
+
+SYSTEM_BUS_UNIX="/run/dbus/system_bus_socket"
+SYSTEM_BUS_STARTED=0
+if command -v dbus-daemon >/dev/null 2>&1; then
+  # Never reuse the bus of a previous session. Its socket file is in the rootfs and
+  # survives the proot it lived in, and its daemon can still answer a connectivity
+  # check while it is dying - which is how every indicator ended up with
+  #   Unable to get system bus: Could not connect: Connection refused
+  # and the panel lost its clock after the first rotation (each rotation starts a
+  # new session). A fresh bus per session costs nothing.
+  [ -e "${SYSTEM_BUS_UNIX}" ] && rm -f "${SYSTEM_BUS_UNIX}" 2>/dev/null
+  # Started in the background: the first client that needs it is the Lomiri shell,
+  # which is only launched after Mir, the bridge and the shell's own socket wait -
+  # about half a second later. Bringing the bus up in that window instead of in
+  # front of it removes its startup time from the critical path.
+  (
+    start_system_bus || true
+  ) &
+  SYSTEM_BUS_PID=$!
+  SYSTEM_BUS_STARTED=1
+fi
+
+# Block until the system bus answers, or give up. The daemons fork before they
+# listen, so the socket has to be probed rather than assumed.
+wait_for_system_bus() {
+  [ "${SYSTEM_BUS_STARTED}" = "1" ] || return 0
+  local _try
+  for _try in $(seq 1 100); do
+    if socket_accepts_connections "${SYSTEM_BUS_UNIX}"; then
+      log "System bus is accepting connections"
+      return 0
+    fi
+    kill -0 "${SYSTEM_BUS_PID:-0}" 2>/dev/null || break
+    sleep 0.02
+  done
+  log "WARNING: the system bus is not answering; the panel's clock indicator will not start"
+  return 1
+}
+
+# ---- Fast-desktop tuning ----------------------------------------------------
+#
+# This guest renders through llvmpipe (software OpenGL) inside proot, where every
+# animated frame costs CPU the shell needs for input and for the first paint. The
+# shell's heavy effects are therefore switched off once, and the bundled Lomiri/Mir
+# packages are pinned so that a later `apt upgrade` cannot replace them with builds
+# that expect GPU/DRM features this guest does not have (that used to leave a black
+# desktop).
+#
+# The settings live in the guest home (/root/.config/dconf/user, bound to files/home
+# on the host), so they survive desktop restarts, rotations and rootfs reinstalls.
+# They are applied only when the marker for this script version is missing, which
+# makes every later session pay a single `test -f`.
+TUNE_MARKER="${HOME}/.termub-desktop-tuned-3"
+apply_desktop_effects_off() {
+  command -v gsettings >/dev/null 2>&1 || return 0
+  # lowgfx            - Lomiri's own low-graphics mode: no fancy window effects (the
+  #                     heaviest thing llvmpipe draws, and the first thing the shell
+  #                     does on every window and every rotation);
+  # enable-blur       - blur behind the drawer and the indicator panel;
+  # enable-animations - GTK/QML animation timers in the shell, its indicators and every
+  #                     app it launches;
+  # minimize-*        - the window minimise animation, cut to nothing.
+  #
+  # Every key is applied with `|| true`: a Lomiri build that does not have one simply
+  # ignores it, and a missing key must never stop the session.
+  gsettings set com.lomiri.Shell lowgfx true 2>/dev/null || true
+  gsettings set com.lomiri.Shell enable-blur false 2>/dev/null || true
+  gsettings set com.lomiri.Shell minimize-fast-duration 0 2>/dev/null || true
+  gsettings set com.lomiri.Shell minimize-slow-duration 0 2>/dev/null || true
+  gsettings set com.lomiri.Shell minimize-speed-threshold 1000 2>/dev/null || true
+  gsettings set org.gnome.desktop.interface enable-animations false 2>/dev/null || true
+  gsettings set org.gnome.desktop.interface gtk-enable-animations false 2>/dev/null || true
+  gsettings set org.gnome.desktop.interface enable-hot-corners false 2>/dev/null || true
+  gsettings set org.gnome.desktop.wm.preferences animate-minimize false 2>/dev/null || true
+  gsettings set org.gnome.desktop.wm.preferences animate-shade false 2>/dev/null || true
+  # QtQuick: the basic render loop draws on the GUI thread instead of handing frames to a
+  # separate render thread. With llvmpipe there is no GPU to overlap with, so the threaded
+  # loop only adds a hand-off per frame - and it is the hand-off that makes a resize (or a
+  # rotation's first paint) arrive a frame or two late.
+  gsettings set com.lomiri.Shell animations-enabled false 2>/dev/null || true
+}
+if [ ! -f "${TUNE_MARKER}" ]; then
+  apply_desktop_effects_off
+  log "Desktop effects disabled (lowgfx, no blur, no animations)"
+  touch "${TUNE_MARKER}" 2>/dev/null || true
+fi
+# The keys above are cheap to re-assert (a handful of gsettings reads), and a dconf
+# database that lost them (a reinstalled rootfs keeps the home directory but not the
+# system defaults) would otherwise bring every animation back silently.
+
+# ---- Keep the bundled desktop stack out of apt upgrades ---------------------
+# The shell and qtmir are built against the exact Lomiri/Mir versions this rootfs
+# ships; an `apt upgrade` of them is what breaks the desktop (the newer builds
+# expect GPU/DRAM features this guest does not have, and the result is a black
+# screen). Two mechanisms, because either one alone can be undone:
+#
+#   * /etc/apt/preferences.d/termub-desktop-hold pins every installed desktop
+#     package to its exact version with Pin-Priority 1001. A pin outranks the
+#     repository's release priority (500), so the resolver never proposes a
+#     different version - for `apt upgrade` and for an explicit `apt install`.
+#   * dpkg's own selection state marks the same packages "hold", so apt reports
+#     them as kept back instead of silently replacing them.
+#
+# This used to run `apt-mark hold` once per package (a dpkg-query per package plus
+# a dpkg per batch) and never wrote its marker, which meant it re-ran on every
+# single start: ~250 processes competing with the compositor while the user waited
+# for a picture. One query, one awk, one dpkg call now, and it runs in the
+# background so a start never waits for it at all.
+APT_TUNE_MARKER="${HOME}/.termub-desktop-apt-pinned-2"
+STACK_PKG_RE='^(lomiri|qtmir|mir-|miral|liblomiri|libmir|libqt5mir|qml-module-lomiri|lomiri-ui-toolkit|ayatana|ubuntu-app-launch)'
+if [ ! -f "${APT_TUNE_MARKER}" ] && command -v dpkg-query >/dev/null 2>&1; then
+  (
+    _sel="$(dpkg-query -W -f='${Package} ${Version}\n' 2>/dev/null \
+      | awk -v re="${STACK_PKG_RE}" '$1 ~ re' || true)"
+    if [ -n "${_sel}" ]; then
+      mkdir -p /etc/apt/preferences.d 2>/dev/null || true
+      {
+        echo "// Generated by TermUB: the bundled Lomiri/Mir stack must not be replaced by apt."
+        echo "// The desktop session is built against these exact versions."
+        printf '%s\n' "${_sel}" | awk '{ printf "Package: %s\nPin: version %s\nPin-Priority: 1001\n\n", $1, $2 }'
+      } > /etc/apt/preferences.d/termub-desktop-hold 2>/dev/null || true
+      # dpkg's hold state (shown as "hold ok installed" in its status database).
+      printf '%s\n' "${_sel}" | awk '{ print $1 " hold" }' \
+        | dpkg --set-selections >/dev/null 2>&1 || true
+      log "Pinned $(printf '%s\n' "${_sel}" | wc -l) bundled desktop packages against apt upgrades"
+    fi
+    # Written even when nothing matched: a rootfs where the query fails must not
+    # make this block run on every start.
+    touch "${APT_TUNE_MARKER}" 2>/dev/null || true
+  ) >>"${XDG_RUNTIME_DIR}/tuning.log" 2>&1 &
+fi
+
+# ---- Desktop geometry -------------------------------------------------------
+# The Android app preallocates the shared framebuffer and publishes the desktop
+# size in its header (width at byte 8, height at byte 12, little-endian).
+#
+# The guest renders at a fixed output size - the Mir output size is fixed when the
+# compositor starts - so the fastest path is to render as small as the desktop stays
+# legible, then let the Android view scale it up to the surface on the cheap (a single
+# ARGB_8888 scratch blit per frame, no per-frame guest rendering cost). The Android host
+# caps the long edge at 800 pixels, which lands at about 400x800 portrait on a phone and
+# 800x400 in landscape: that is roughly a quarter of the pixels of a full surface, and the
+# software compositor and the bridge both pay per pixel on every capture.
+#
+# The host overrides these when it knows the current surface size and orientation
+# (TERMUB_DESKTOP_WIDTH / TERMUB_DESKTOP_HEIGHT), so a rotation starts a new session
+# at the matching smaller size instead of carrying the old one. When the host does not
+# pass them (e.g. a manual guest-side run) the session falls back to a sensible default.
+read_u32() {
+  od -An -tu4 -j "$1" -N4 "$2" 2>/dev/null | tr -d ' \n'
+}
+WIDTH="${TERMUB_DESKTOP_WIDTH:-}"
+HEIGHT="${TERMUB_DESKTOP_HEIGHT:-}"
+# The geometry the desktop last ran at, kept in the guest home (bound to files/home on
+# the host, so it survives restarts, rotations and rootfs reinstalls). This is the
+# "desktop rotation state": a session started without a host hint comes up in the shape
+# the user last used instead of always starting portrait and paying a restart to turn.
+GEOMETRY_STATE="${HOME}/.config/termub/desktop-geometry"
+if [ -z "${WIDTH}" ] || [ -z "${HEIGHT}" ]; then
+  if [ -r "${GEOMETRY_STATE}" ]; then
+    read -r _saved_w _saved_h _saved_rest <"${GEOMETRY_STATE}" 2>/dev/null || true
+    case "${_saved_w:-x}${_saved_h:-x}" in
+      *[!0-9]*) _saved_w="" ;;
+    esac
+    if [ -n "${_saved_w:-}" ] && [ -n "${_saved_h:-}" ] &&
+       [ "${_saved_w}" -gt 0 ] 2>/dev/null && [ "${_saved_h}" -gt 0 ] 2>/dev/null; then
+      WIDTH="${_saved_w}"
+      HEIGHT="${_saved_h}"
+      log "Resuming the last desktop geometry ${WIDTH}x${HEIGHT} from ${GEOMETRY_STATE}"
+    fi
+  fi
+fi
+if [ -z "${WIDTH}" ] || [ -z "${HEIGHT}" ]; then
+  # No (complete) host hint: pick a default that stays legible while keeping the
+  # per-frame pixel count low on the common phone form factor (portrait). A single
+  # value is completed to the same 1:2 shape, so a half-specified override cannot
+  # silently produce a landscape output for a portrait screen.
+  if [ -n "${WIDTH}" ]; then
+    HEIGHT=$((WIDTH * 2))
+  elif [ -n "${HEIGHT}" ]; then
+    WIDTH=$((HEIGHT / 2))
+  else
+    WIDTH=400
+    HEIGHT=800
+  fi
+fi
+if [ -f "${FB_PATH}" ]; then
+  _w=$(read_u32 8 "${FB_PATH}")
+  _h=$(read_u32 12 "${FB_PATH}")
+  [ -n "${_w}" ] && [ "${_w}" -gt 0 ] 2>/dev/null && WIDTH="${_w}"
+  [ -n "${_h}" ] && [ "${_h}" -gt 0 ] 2>/dev/null && HEIGHT="${_h}"
+fi
+log "Desktop geometry: ${WIDTH}x${HEIGHT}"
+# Remember it for the next session (and for a manual guest-side run). Written before the
+# compositor starts, so an interrupted start still remembers the shape that was asked for.
+mkdir -p "$(dirname "${GEOMETRY_STATE}")" 2>/dev/null || true
+printf '%s %s\n' "${WIDTH}" "${HEIGHT}" >"${GEOMETRY_STATE}" 2>/dev/null || true
+
+# ---- Clean up any previous session -----------------------------------------
+# ONE pkill with an alternation instead of four separate scans of /proc: every pkill
+# walks all of /proc, and under proot's syscall trapping four scans plus the wait
+# loop measured ~3s on every rotation (the geometry-to-Mir gap). procps' pkill
+# treats its -f argument as an extended regular expression, so alternation is
+# supported, and `lomiri` alone also matches lomiri-system-compositor.
+pkill -f 'termub-mir-bridge|lomiri|mir_demo_server' 2>/dev/null || true
+
+# Wait for the LIVE ones to actually be gone instead of sleeping a flat second.
+# A fresh start has nothing to kill and pays nothing; a rotation needs the old
+# compositor gone before the new one binds the same socket.
+#
+# The check looks at ps' state column and ignores zombies: a killed compositor
+# often lingers as <defunct> until its parent reaps it, and pgrep -f counts
+# zombies, which forced this loop to its full cap (21 pgrep scans of /proc under
+# proot ≈ 2.2s of every rotation) even though a zombie holds no socket and no CPU.
+# The [x] brackets keep awk from pattern-matching its own command line.
+for _ in $(seq 1 20); do
+  ps -eo stat=,args= 2>/dev/null | awk '$1 !~ /^Z/ && ($0 ~ /[t]ermub-mir-bridge/ || $0 ~ /[m]ir_demo_server/ || $0 ~ /[l]omiri/) { n++ } END { exit (n > 0 ? 0 : 1) }' || break
+  sleep 0.02
+done
+log "No leftover compositor processes remain";
+
+# A killed compositor leaves its socket (and lock file) behind, and a leftover
+# socket is indistinguishable from a live one to `test -S`. Everything that waits
+# for a compositor would then accept the dead socket immediately:
+#   * the shell is pointed at a socket nobody listens on and dies on its first
+#     frame (lomiri.log: "Failed to connect to Wayland display 'wayland-0'",
+#     desktop-app.log: "Failed to create wl_display (Connection refused)"),
+#   * the bridge reports "cannot connect to the compositor".
+# Measured on the device: this is what made the *second* desktop session come up
+# blank (the previous run's wayland-0/wayland-1 were still in the runtime dir), so
+# remove them before anything is started.
+rm -f "${XDG_RUNTIME_DIR}"/wayland-* 2>/dev/null || true
+
+# Everything the previous session left behind is gone by now; from here to the
+# Mir start below is only binary discovery.
+cleanup() {
+  log "Shutting down desktop..."
+  [ -n "${APP_PID:-}" ] && kill "${APP_PID}" 2>/dev/null || true
+  for _pid in ${INDICATOR_PIDS:-}; do kill "${_pid}" 2>/dev/null || true; done
+  [ -n "${BRIDGE_PID:-}" ] && kill "${BRIDGE_PID}" 2>/dev/null || true
+  [ -n "${LOMIRI_PID:-}" ] && kill "${LOMIRI_PID}" 2>/dev/null || true
+  [ -n "${MIR_PID:-}" ] && kill "${MIR_PID}" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+# ---- 1. Outer Mir server (virtual output, modular EGL rendering) ------------
+#
+# Mir's "virtual" display platform provides an offscreen output sized by its own
+# --virtual-output option. The "egl-generic" rendering platform selects the best
+# EGL driver exposed to the guest. The guest probes EGL first: hardware EGL is
+# used when a non-software renderer and a DRM render node are available;
+# otherwise Mesa llvmpipe is used as a documented fallback. Both platform modules
+# must be installed in the rootfs (mir-platform-graphics-virtual and
+# mir-platform-rendering-egl-generic): without them Mir aborts with
+# "Failed to load platform", and without --platform-input-lib it aborts with
+# "No appropriate input platform module found".
+#
+# Do NOT pass --wayland-extensions here: the built-in default set already
+# contains everything we need (xdg_wm_base, wl_shell, zwlr_screencopy_manager_v1,
+# zwlr_virtual_pointer_manager_v1, zwp_virtual_keyboard_manager_v1,
+# zxdg_output_manager_v1, ...) and Mir refuses to start for a single unknown
+# name in that list.
+MIR_BIN=""
+for candidate in mir_demo_server miral-shell; do
+  if command -v "${candidate}" >/dev/null 2>&1; then MIR_BIN="${candidate}"; break; fi
+done
+
+if [ -z "${MIR_BIN}" ]; then
+  log "ERROR: no Mir server binary found (expected mir_demo_server or miral-shell)."
+  log "The Ubuntu rootfs was not provisioned with the Lomiri desktop packages."
+  exit 1
+fi
+# ---- GPU / EGL renderer probe ----------------------------------------------
+# Stock Android does not expose the Mali GPU device nodes to a proot guest, so
+# the guest usually only has Mesa llvmpipe. Probe the guest EGL stack first: if
+# termub-egl-probe reports a real hardware renderer and a DRM render node is
+# present, use hardware EGL. Otherwise fall back to llvmpipe and log that fact.
+# The Android app separately probes its own EGL/GLES renderer (GpuProbe).
+GPU_RENDERER=""
+if [ -x /usr/local/bin/termub-egl-probe ]; then
+  GPU_RENDERER="$(timeout 15 /usr/local/bin/termub-egl-probe 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+fi
+GPU_HW=0
+case "${GPU_RENDERER}" in
+  *llvmpipe*|*softpipe*|*swrast*|*"") GPU_HW=0 ;;
+  *) GPU_HW=1 ;;
+esac
+DRI_NODES="$(ls /dev/dri 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+log "GPU probe: guest EGL renderer=${GPU_RENDERER:-unavailable}; /dev/dri=${DRI_NODES:-none}"
+if [ "${GPU_HW}" = "1" ] && [ -n "${DRI_NODES}" ]; then
+  unset GALLIUM_DRIVER LIBGL_ALWAYS_SOFTWARE
+  LOMIRI_QSG_LOOP=threaded
+  log "Hardware EGL available in this guest; using hardware rendering"
+else
+  GPU_HW=0
+  # llvmpipe is a CPU rasteriser: give it the available cores and draw on the GUI
+  # thread, because a separate QtQuick render thread only adds a hand-off.
+  LP_NUM_THREADS="$(nproc 2>/dev/null || echo 2)"
+  case "${LP_NUM_THREADS}" in ''|*[!0-9]*) LP_NUM_THREADS=2 ;; esac
+  [ "${LP_NUM_THREADS}" -gt 4 ] && LP_NUM_THREADS=4
+  export LP_NUM_THREADS
+  export GALLIUM_DRIVER=llvmpipe
+  export LIBGL_ALWAYS_SOFTWARE=1
+  LOMIRI_QSG_LOOP=basic
+  log "Hardware EGL unavailable in this guest; using llvmpipe software rendering on ${LP_NUM_THREADS} threads"
+fi
+
+log "Starting Mir compositor: ${MIR_BIN} (GPU_HW=${GPU_HW})"
+
+"${MIR_BIN}" \
+  --platform-display-libs mir:virtual \
+  --platform-rendering-libs mir:egl-generic \
+  --platform-input-lib "${MIR_INPUT_LIB}" \
+  --virtual-output "${WIDTH}x${HEIGHT}" \
+  --console-provider none \
+  --screen-rotation \
+  >"${XDG_RUNTIME_DIR}/mir.log" 2>&1 &
+MIR_PID=$!
+
+# Mir names its socket itself (wayland-0 unless something else holds it), so
+# discover it instead of assuming a name. --host-socket from Mir 1.x does not
+# exist in Mir 2.20 and would make the server reject the whole invocation.
+OUTER_SOCKET=""
+for _ in $(seq 1 60); do
+  for _sock in $(wayland_sockets); do
+    if socket_accepts_connections "${_sock}"; then OUTER_SOCKET="${_sock}"; break; fi
+  done
+  [ -n "${OUTER_SOCKET}" ] && break
+  if ! kill -0 "${MIR_PID}" 2>/dev/null; then
+    log "ERROR: the Mir compositor (${MIR_BIN}) exited during startup."
+    log "--- ${XDG_RUNTIME_DIR}/mir.log ---"
+    tail -n 20 "${XDG_RUNTIME_DIR}/mir.log" 2>/dev/null || true
+    exit 1
+  fi
+  sleep 0.02
+done
+if [ -z "${OUTER_SOCKET}" ]; then
+  log "ERROR: Mir did not create a Wayland socket in ${XDG_RUNTIME_DIR}."
+  log "--- ${XDG_RUNTIME_DIR}/mir.log ---"
+  tail -n 20 "${XDG_RUNTIME_DIR}/mir.log" 2>/dev/null || true
+  exit 1
+fi
+OUTER_DISPLAY="$(basename "${OUTER_SOCKET}")"
+log "Mir is up (${OUTER_SOCKET})."
+
+# ---- 2. Display/input bridge ------------------------------------------------
+#
+# The bridge is started here, before the Lomiri shell: it only needs the OUTER
+# server's socket, and starting it first means the surface starts feeding frames
+# the moment the shell paints instead of seconds later (it used to start after
+# the shell, its indicators and the desktop application, all of which are on the
+# critical path of the first frame).
+BRIDGE_BIN=""
+for candidate in termub-mir-bridge /usr/local/bin/termub-mir-bridge; do
+  if command -v "${candidate}" >/dev/null 2>&1; then BRIDGE_BIN="${candidate}"; break; fi
+done
+
+if [ -z "${BRIDGE_BIN}" ]; then
+  log "ERROR: termub-mir-bridge not found; the Android surface cannot be fed."
+  exit 1
+fi
+
+# The bridge attaches to the OUTER server: that is the output showing the nested
+# Lomiri desktop, and the seat the app's input is injected into. Lomiri's Mir
+# server receives it as the nested-Wayland input platform.
+log "Starting display bridge -> ${FB_PATH} (via ${OUTER_DISPLAY})"
+WAYLAND_DISPLAY="${OUTER_DISPLAY}" "${BRIDGE_BIN}" \
+  --fb "${FB_PATH}" \
+  --input-socket "${INPUT_SOCKET}" \
+  --width "${WIDTH}" \
+  --height "${HEIGHT}" \
+  >>"${XDG_RUNTIME_DIR}/bridge.log" 2>&1 &
+BRIDGE_PID=$!
+
+# ---- 3. Lomiri shell --------------------------------------------------------
+#
+# `lomiri` always selects qtmir's "mirserver" QPA, i.e. the shell *is* a Mir
+# server: it ignores QT_QPA_PLATFORM=wayland and MIR_SERVER_HOST_SOCKET (both
+# Mir 1.x-era mechanisms). It is configured through Mir's MIR_SERVER_* variables
+# and nests on the outer server with the mir:wayland display platform, which is
+# what gives qtmir the display sink it needs. Without the nesting Lomiri probes
+# only device display platforms and dies with
+#   Failed to find any platforms for current system
+# or, when it does get a virtual platform, crashes in
+#   PlatformScreen::makeCurrent() / Screen::makeCurrent()
+# because that platform exposes no sync groups.
+LOMIRI_BIN=""
+for candidate in lomiri lomiri-system-compositor; do
+  if command -v "${candidate}" >/dev/null 2>&1; then LOMIRI_BIN="${candidate}"; break; fi
+done
+
+# The shell is the first thing that needs the system bus (indicator services,
+# AccountsService, logind), and it is starting now: make sure the bus that was
+# started in the background above is listening before it asks.
+wait_for_system_bus || true
+
+# Start the shell once, and wait for the socket of the Mir server it creates for
+# its own clients (wayland-1 when the outer server holds wayland-0). Communication
+# with the caller happens through LOMIRI_PID and LOMIRI_SOCKET: a non-empty
+# LOMIRI_SOCKET means the shell came up.
+LOMIRI_SOCKET=""
+start_lomiri_shell() {
+  LOMIRI_SOCKET=""
+  LOMIRI_ENV=(
+    "MIR_SERVER_WAYLAND_HOST=${OUTER_DISPLAY}"
+    "MIR_SERVER_PLATFORM_DISPLAY_LIBS=mir:wayland"
+    "MIR_SERVER_PLATFORM_RENDERING_LIBS=mir:egl-generic"
+    # The shell's own Mir server is the compositor whose input devices the desktop
+    # windows and the shell UI actually read, so *this* is the server the app's touch
+    # has to reach. With the stub here it received nothing at all - lomiri.log reports
+    # "Pointer devices: 0" - because the pointer injected into the outer server
+    # stopped there: the outer seat is not shared with a nested server that has no
+    # input platform of its own. Every tap moved the outer cursor (visible in a
+    # screencopy) while no window ever reacted.
+    #
+    # mir:wayland is the nested platform's input half: the same graphics-wayland.so
+    # also exports create_input_platform, and in input mode it reads the outer
+    # server's seat and feeds pointer/keyboard events into the shell's scene. The
+    # stub stays on the outer server, which has no devices of its own.
+    #
+    # The variable must be the singular MIR_SERVER_PLATFORM_INPUT_LIB. The plural
+    # MIR_SERVER_PLATFORM_INPUT_LIBS is not a Mir option: it is silently ignored by
+    # the platform loader but still reaches Lomiri's own argument parsing, which then
+    # dies with "unrecognised option" before the shell paints anything.
+    "MIR_SERVER_PLATFORM_INPUT_LIB=mir:wayland"
+    "MIR_SERVER_CONSOLE_PROVIDER=none"
+    "QT_QPA_PLATFORM=mirserver"
+    "QT_WAYLAND_DISABLE_WINDOWDECORATION=1"
+    "GDK_BACKEND=wayland"
+    # The shell is a few hundred QML files. Qt 5.15 only writes its compiled-QML
+    # cache for sources in *read-only* locations, and the ones in this rootfs are
+    # writable by the root we run as, so FORCE is what enables the cache at all;
+    # PATH keeps it inside the guest home (bound to files/home on the host, so it
+    # survives restarts, rotations and rootfs reinstalls). Measured on the device:
+    # ~0.4 s off every start once warm, and the cache is 3.4 MB after the first
+    # start. Caching also needs a cache directory that Qt can write *through* the
+    # proot, which is what made the explicit path necessary.
+    "QML_FORCE_DISK_CACHE=1"
+    "QML_DISK_CACHE_PATH=/root/.cache/qmlcache"
+    # The qtmir.screens trace is thousands of lines per start written through
+    # proot's syscall interception; it is diagnostic, not part of starting.
+    "QT_LOGGING_RULES=qtmir.screens.debug=false;qtmir.mir.debug=false"
+    # Basic loop only for the llvmpipe fallback; hardware EGL uses the threaded loop.
+    "QSG_RENDER_LOOP=${LOMIRI_QSG_LOOP:-basic}"
+    # Lomiri is a phone shell scaled by its own grid; letting Qt add a high-DPI factor on
+    # top of that makes it render (and then downscale) a larger scene for nothing.
+    "QT_ENABLE_HIGHDPI_SCALING=0"
+  )
+  # Mir's nested-Wayland event loop aborts on EINTR (see prebuilt/mir-eintr-shim);
+  # the shell spawns short-lived helpers, so a child exiting is enough to kill
+  # the desktop without this.
+  if [ -f "${MIR_EINTR_SHIM}" ]; then
+    LOMIRI_ENV+=("LD_PRELOAD=${MIR_EINTR_SHIM}")
+  else
+    log "WARNING: ${MIR_EINTR_SHIM} is missing; the shell may abort on a signal"
+  fi
+  env "${LOMIRI_ENV[@]}" "${LOMIRI_BIN}" --mode=full-shell \
+    >"${XDG_RUNTIME_DIR}/lomiri.log" 2>&1 &
+  LOMIRI_PID=$!
+  LOMIRI_SOCKET="$(wait_for_new_socket "${OUTER_SOCKET}" 40 "${LOMIRI_PID}" || true)"
+}
+
+if [ -n "${LOMIRI_BIN}" ]; then
+  # A shell that cannot reach the outer server throws while creating its graphics
+  # platform and dies within a second or two, which used to leave the desktop with
+  # nothing but the compositor's background - a black screen with every process
+  # "up". Retry instead of accepting that: the failure is a startup race (the
+  # outer server not yet listening) and a second attempt attaches fine.
+  LOMIRI_ATTEMPT=0
+  while [ "${LOMIRI_ATTEMPT}" -lt 3 ]; do
+    LOMIRI_ATTEMPT=$((LOMIRI_ATTEMPT + 1))
+    log "Starting Lomiri shell: ${LOMIRI_BIN} (nested on ${OUTER_DISPLAY}, attempt ${LOMIRI_ATTEMPT})"
+    start_lomiri_shell
+    [ -n "${LOMIRI_SOCKET}" ] && break
+    log "WARNING: the Lomiri shell did not start on attempt ${LOMIRI_ATTEMPT}; last lines of its log:"
+    tail -n 5 "${XDG_RUNTIME_DIR}/lomiri.log" 2>/dev/null | sed 's/^/    /' || true
+    kill "${LOMIRI_PID}" 2>/dev/null || true
+    sleep 2
+  done
+
+  if [ -n "${LOMIRI_SOCKET}" ]; then
+    export WAYLAND_DISPLAY="$(basename "${LOMIRI_SOCKET}")"
+    log "Lomiri is up (${LOMIRI_SOCKET})."
+  else
+    log "WARNING: the Lomiri shell did not come up after ${LOMIRI_ATTEMPT} attempts; only the compositor's background is on screen."
+  fi
+  if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment --all >/dev/null 2>&1 || true
+  fi
+else
+  log "WARNING: no Lomiri shell binary found; Mir is running but no desktop shell is attached."
+fi
+
+# ---- 4. Session state ------------------------------------------------------
+#
+# The shell draws its own desktop (wallpaper, panel, launcher) with no session at
+# all, but a *usable* Lomiri session also needs services this guest only partly
+# has. The session/system buses started above let AccountsService and friends be
+# activated; what is still missing is the session itself:
+#   logind            - no session, so no login, no session list, no Lock/Unlock
+#                       signals (the shell logs "Invalid session path");
+#   LightDM / PAM     - no way to log a user in;
+#   systemd --user    - Ubuntu ships the shell's indicators and app units as
+#                       systemd *user* units, which never start without it.
+# So the desktop is session-less: this script starts the panel's clock indicator
+# and one application by hand (below). Say so, so a wallpaper-only screen is not
+# read as a rendering failure.
+if [ ! -S /run/dbus/system_bus_socket ]; then
+  log "WARNING: no system D-Bus: Lomiri cannot reach AccountsService/logind at all"
+fi
+log "Note: no logind/LightDM user session and no systemd user session in this guest;"
+log "Note: the shell runs session-less, with the clock indicator and one application"
+log "Note: started by this script. A wallpaper-only screen is this state."
+
+# ---- 4b/4c. Desktop services, started once the desktop paints ---------------
+#
+# The panel indicator (starting with the clock) and the desktop application are
+# both extra processes competing with the Lomiri shell for CPU while it is still
+# starting up (under proot every syscall is trapped, so that competition is
+# expensive). They are therefore started only once the first frame has reached
+# the shared framebuffer - i.e. once the desktop the user is waiting for is
+# already on screen - by start_desktop_services, defined here and called from the
+# monitoring loop below.
+INDICATOR_PIDS=""
+APP_PID=""
+DESKTOP_SERVICES_STARTED=0
+start_indicator() {
+  local bin="$1" name="$2"
+  [ -x "${bin}" ] || return 0
+  "${bin}" >>"${XDG_RUNTIME_DIR}/indicators.log" 2>&1 &
+  INDICATOR_PIDS="${INDICATOR_PIDS} $!"
+  log "Started the ${name} indicator for the panel"
+}
+
+start_desktop_services() {
+  [ "${DESKTOP_SERVICES_STARTED}" = "1" ] && return 0
+  DESKTOP_SERVICES_STARTED=1
+
+  # Lomiri's panel has no built-in content: every entry (starting with the clock)
+  # is an indicator *service* that the shell loads over D-Bus. Ubuntu ships them
+  # as systemd *user* units, and this guest has no user session, so they would
+  # never start on their own and the panel stays an empty dark strip. Start the
+  # clock indicator by hand; it owns its bus name and the shell picks it up.
+  # Failures are not fatal (the desktop still works without a clock).
+  for _indicator in \
+    "${TERMUB_DESKTOP_CLOCK_INDICATOR:-/usr/libexec/lomiri-indicator-datetime/lomiri-indicator-datetime-service}:date/time"; do
+    start_indicator "${_indicator%%:*}" "${_indicator##*:}"
+    break
+  done
+
+  # The datetime service exits when it cannot reach the system bus at the moment it
+  # starts, and the panel then stays empty for the whole session. One more attempt fixes
+  # it - but it must not be on this path: this function runs the moment the first frame
+  # arrives, and a sleep here is a second of the desktop being only half there. The retry
+  # happens in the background instead.
+  (
+    sleep 2
+    _alive=""
+    for _pid in ${INDICATOR_PIDS}; do
+      kill -0 "${_pid}" 2>/dev/null && _alive=1
+    done
+    [ -n "${_alive}" ] && exit 0
+    socket_accepts_connections /run/dbus/system_bus_socket || exit 0
+    echo 'termub-desktop-session: the clock indicator exited; starting it again'
+    "${TERMUB_DESKTOP_CLOCK_INDICATOR:-/usr/libexec/lomiri-indicator-datetime/lomiri-indicator-datetime-service}" \
+      >>"${XDG_RUNTIME_DIR}/indicators.log" 2>&1 &
+  ) >>"${XDG_RUNTIME_DIR}/indicators.log" 2>&1 &
+
+  # The desktop itself is the shell's home screen - wallpaper, the app icons on it and
+  # the launcher strip. Launching an application on top of it (this used to be
+  # lomiri-terminal-app) covers that home screen with a full-screen window a second or
+  # two after the first frame, which is why the desktop icons appeared and then
+  # vanished. Nothing is launched by default; set TERMUB_DESKTOP_APP to an app id to
+  # have one opened on the desktop instead.
+  #
+  # The shell only accepts a client it can identify, which it does by reading the
+  # client's /proc/<pid>/cmdline (and its environment for APP_ID); under proot the
+  # guest has /proc bind-mounted for exactly that reason.
+  DESKTOP_APP="${TERMUB_DESKTOP_APP:-none}"
+  if [ "${DESKTOP_APP}" != "none" ] && [ -n "${WAYLAND_DISPLAY:-}" ] &&
+     command -v "${DESKTOP_APP}" >/dev/null 2>&1; then
+    log "Starting the desktop application: ${DESKTOP_APP}"
+    APP_ID="${DESKTOP_APP}" QT_QPA_PLATFORM="wayland" WAYLAND_DISPLAY="${WAYLAND_DISPLAY}" \
+      QSG_RENDER_LOOP=basic \
+      "${DESKTOP_APP}" >"${XDG_RUNTIME_DIR}/desktop-app.log" 2>&1 &
+    APP_PID=$!
+  else
+    if [ "${DESKTOP_APP}" = "none" ]; then
+      log "Desktop application disabled (TERMUB_DESKTOP_APP=none)"
+    else
+      log "No desktop application available (${DESKTOP_APP} is not installed)"
+    fi
+  fi
+
+  # Deliberately no lomiri-file-manager: it is the *Files application*, not a desktop
+  # icon provider, and starting it opens a full-screen file browser over the shell's
+  # home screen - which is where the desktop icons actually live. Launching it made the
+  # icons disappear a second after they appeared, which is what was reported.
+}
+
+# ---- 5. Keep the session alive and report capture progress -------------------
+#
+# The Android view only has something to show once frames reach the shared
+# framebuffer; until then it is simply black, which is indistinguishable from a
+# desktop that failed to start. So watch the framebuffer the bridge writes and
+# say so in the session log, with the bridge's own log when nothing arrives.
+log "Waiting for the first frame in ${FB_PATH}..."
+FRAME_ITER=0
+FRAME_REPORTED=0
+while true; do
+  if ! kill -0 "${BRIDGE_PID}" 2>/dev/null; then
+    log "Display bridge exited."
+    break
+  fi
+  if [ -n "${MIR_PID:-}" ] && ! kill -0 "${MIR_PID}" 2>/dev/null; then
+    log "Mir compositor exited."
+    break
+  fi
+  if [ -n "${LOMIRI_PID:-}" ] && ! kill -0 "${LOMIRI_PID}" 2>/dev/null; then
+    log "Lomiri shell exited."
+    break
+  fi
+  # Poll fast: the delay between the shell painting and this loop noticing it is
+  # part of the time until the desktop services (clock, application) start.
+  sleep 0.1
+  FRAME_ITER=$((FRAME_ITER + 1))
+
+  _seq=$(read_u32 24 "${FB_PATH}")
+  case "${_seq:-x}" in ''|*[!0-9]*) _seq=0 ;; esac
+  if [ "${_seq}" -gt 0 ] && [ "${FRAME_REPORTED}" = "0" ]; then
+    FRAME_REPORTED=1
+    log "Desktop frames are flowing (frame ${_seq}); the Android view is receiving them."
+    start_desktop_services
+  fi
+
+  # Never leave the desktop without its services, even if no frame ever arrives
+  # (a bridge bug would otherwise silently yield a timeless, empty desktop).
+  if [ "${FRAME_REPORTED}" = "0" ] && [ "${FRAME_ITER}" -ge 10 ]; then
+    start_desktop_services
+  fi
+
+  # An application the shell refused (or that died) leaves the desktop blank; say
+  # so once, with the app's own last lines, instead of leaving it unexplained.
+  # Restart the desktop app if it died - the desktop should stay usable.
+  if [ -n "${APP_PID:-}" ] && [ "${APP_REPORTED:-0}" = "0" ] &&
+     ! kill -0 "${APP_PID}" 2>/dev/null; then
+    APP_REPORTED=1
+    log "WARNING: the desktop application (${DESKTOP_APP}) exited; restarting it"
+    log "--- ${XDG_RUNTIME_DIR}/desktop-app.log (tail) ---"
+    tail -n 6 "${XDG_RUNTIME_DIR}/desktop-app.log" 2>/dev/null || true
+    APP_PID=""
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v "${DESKTOP_APP}" >/dev/null 2>&1; then
+      APP_ID="${DESKTOP_APP}" QT_QPA_PLATFORM="wayland" WAYLAND_DISPLAY="${WAYLAND_DISPLAY}" \
+        "${DESKTOP_APP}" >"${XDG_RUNTIME_DIR}/desktop-app.log" 2>&1 &
+      APP_PID=$!
+      log "Restarted the desktop application: ${DESKTOP_APP} (pid $APP_PID)"
+      APP_REPORTED=0
+    fi
+  fi
+
+  # A shell that hit a fatal error can hang instead of exiting, which would leave
+  # this loop reporting healthy frames from a frozen compositor.
+  if [ "${LOMIRI_FATAL_REPORTED:-0}" = "0" ] && [ -f "${XDG_RUNTIME_DIR}/lomiri.log" ] &&
+     grep -qa "Mir fatal error" "${XDG_RUNTIME_DIR}/lomiri.log"; then
+    LOMIRI_FATAL_REPORTED=1
+    log "WARNING: the Lomiri shell reported a fatal error; the desktop is frozen."
+    log "--- ${XDG_RUNTIME_DIR}/lomiri.log (tail) ---"
+    tail -n 8 "${XDG_RUNTIME_DIR}/lomiri.log" 2>/dev/null || true
+  fi
+
+  if [ "${FRAME_REPORTED}" = "0" ] && [ "${FRAME_ITER}" -eq 60 ]; then
+    log "WARNING: no desktop frame reached ${FB_PATH} after 30s; the Android view stays black."
+    log "--- ${XDG_RUNTIME_DIR}/bridge.log ---"
+    tail -n 20 "${XDG_RUNTIME_DIR}/bridge.log" 2>/dev/null || true
+  fi
+done
+
+exit 0

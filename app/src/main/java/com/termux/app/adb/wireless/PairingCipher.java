@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — pairing_auth AES-128-GCM cipher.
+ * TermUB ADB bridge — pairing_auth AES-128-GCM cipher.
  *
  * Mirrors AOSP packages/modules/adb/pairing_auth/aes_128_gcm.cpp exactly:
  *  - key = HKDF-SHA256(spake2_key, info="adb pairing_auth aes-128-gcm key",

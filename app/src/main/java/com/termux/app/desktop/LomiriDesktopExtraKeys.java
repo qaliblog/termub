@@ -34,7 +34,7 @@ public final class LomiriDesktopExtraKeys implements ExtraKeysView.IExtraKeysVie
         void onPasteFromClipboard();
     }
 
-    // Modifier bits shared with termdeb-mir-bridge.c.
+    // Modifier bits shared with termub-mir-bridge.c.
     public static final int MOD_CTRL = 1;
     public static final int MOD_ALT = 2;
     public static final int MOD_SHIFT = 4;

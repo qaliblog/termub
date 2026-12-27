@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — network transport manager.
+ * TermUB ADB bridge — network transport manager.
  *
  * Owns every live RemoteDevice, handles `adb connect/disconnect`, status
  * queries, and background reconnection with exponential backoff (1s → 30s).
@@ -11,7 +11,7 @@ package com.termux.app.adb.remote;
 
 import android.content.Context;
 
-import com.termux.app.adb.TermdebAdbBridge;
+import com.termux.app.adb.TermubAdbBridge;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -48,7 +48,7 @@ public final class AdbTransportManager {
     private AdbTransportManager() {
     }
 
-    /** Initialize with the app context (called from TermdebAdbBridge.start). */
+    /** Initialize with the app context (called from TermubAdbBridge.start). */
     public static void init(Context context) {
         sAppContext = context.getApplicationContext();
     }
@@ -72,7 +72,7 @@ public final class AdbTransportManager {
         try {
             keys = AdbKeyStore.get(sAppContext);
         } catch (Exception e) {
-            TermdebAdbBridge.logError(LOG_TAG, "Key load failed: " + e);
+            TermubAdbBridge.logError(LOG_TAG, "Key load failed: " + e);
             return "cannot connect to " + spec + ": key error " + e.getMessage();
         }
 
@@ -113,7 +113,7 @@ public final class AdbTransportManager {
                 sDevices.put(spec, device);
             }
             AdbSettingsStore.get(sAppContext).setLastEndpoint(h, port);
-            TermdebAdbBridge.logInfo(LOG_TAG, "connected to " + spec
+            TermubAdbBridge.logInfo(LOG_TAG, "connected to " + spec
                 + " (" + device.getAuthState() + ")");
             // Authorizing a new device requires the user to accept the RSA
             // dialog on the remote screen; until then device services fail
@@ -121,7 +121,7 @@ public final class AdbTransportManager {
             // pretending a fully authorized transport.
             return "connected to " + spec;
         } catch (IOException e) {
-            TermdebAdbBridge.logWarn(LOG_TAG, "connect " + spec + " failed: " + e.getMessage());
+            TermubAdbBridge.logWarn(LOG_TAG, "connect " + spec + " failed: " + e.getMessage());
             String msg = e.getMessage();
             if (msg != null && msg.startsWith("unauthorized device:")) {
                 return msg;
@@ -280,7 +280,7 @@ public final class AdbTransportManager {
         }
     }
 
-    /** Called from TermdebAdbBridge.start: load config, reconnect if enabled. */
+    /** Called from TermubAdbBridge.start: load config, reconnect if enabled. */
     public static void boot() {
         Context app = sAppContext;
         if (app == null) return;

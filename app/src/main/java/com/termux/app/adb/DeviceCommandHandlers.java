@@ -285,7 +285,7 @@ class DeviceCommandHandlers {
 
         String filter = extractFilter(rest);
 
-        android.content.Context ctx = TermdebAdbBridge.appContext();
+        android.content.Context ctx = TermubAdbBridge.appContext();
         StringBuilder out = new StringBuilder();
         if (ctx == null) {
             // No context (bridge used before Application init): the honest

@@ -1,19 +1,19 @@
 name: Build (Lomiri Desktop)
 
-# Dedicated workflow for the TermDeb Lomiri desktop APK.
+# Dedicated workflow for the TermUB Lomiri desktop APK.
 #
 # This workflow is deliberately separate from .github/workflows/debug_build.yml:
-# it produces a DIFFERENT APK variant that bundles a Debian trixie rootfs with
-# the Lomiri desktop, the Mir compositor and the TermDeb Mir display bridge
+# it produces a DIFFERENT APK variant that bundles a Ubuntu 26.04 LTS rootfs with
+# the Lomiri desktop, the Mir compositor and the TermUB Mir display bridge
 # installed for ARM64. The existing terminal build and workflow remain untouched.
 #
 # Display architecture (no VNC / remote desktop):
-#   * an outer Mir server runs inside the packaged Debian trixie guest on an
+#   * an outer Mir server runs inside the packaged Ubuntu 26.04 LTS guest on an
 #     offscreen "virtual" output rendered in software;
 #   * the Lomiri shell runs its own Mir server (qtmir) nested on that output
 #     through Mir's nested-Wayland platform - the virtual platform exposes no
 #     display sync groups, so the shell cannot render on it directly;
-#   * termdeb-mir-bridge captures the outer compositor's output with the Wayland
+#   * termub-mir-bridge captures the outer compositor's output with the Wayland
 #     wlr-screencopy protocol and writes it to a shared, memory-mapped framebuffer
 #     that the Android app maps and presents on its surface;
 #   * the existing Termux mini-keyboard (unchanged, pinned to the bottom of the
@@ -31,7 +31,7 @@ on:
       - 'lomiri-desktop/**'
     paths:
       - 'app/src/main/**'
-      - 'termdeb-assets/**'
+      - 'termub-assets/**'
       - '.github/workflows/lomiri_desktop_build.yml'
 
 jobs:
@@ -59,9 +59,9 @@ jobs:
           if ls "$ANDROID_HOME"/ndk/*/ndk-build >/dev/null 2>&1; then
             echo "NDK already installed: $(ls -1d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)"
           else
-            echo "No NDK found; installing ndk;27.0.12077973"
+            echo "No NDK found; installing ndk;29.0.14206865"
             yes | "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null 2>&1 || true
-            "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager --install "ndk;27.0.12077973" >/tmp/sdkmanager-ndk.log 2>&1 || {
+            "$ANDROID_HOME"/cmdline-tools/latest/bin/sdkmanager --install "ndk;29.0.14206865" >/tmp/sdkmanager-ndk.log 2>&1 || {
               echo "sdkmanager NDK install failed:";
               tail -30 /tmp/sdkmanager-ndk.log;
               exit 1;
@@ -69,15 +69,15 @@ jobs:
             echo "Installed: $(ls -1d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)"
           fi
 
-      - name: Cache TermDeb assets
+      - name: Cache TermUB assets
         uses: actions/cache@v4
         with:
           path: |
-            build/termdeb-assets
-            app/src/main/assets/termdeb-runtime
-          key: termdeb-lomiri-assets-${{ runner.os }}-${{ hashFiles('termdeb-assets/manifest.json') }}
+            build/termub-assets
+            app/src/main/assets/termub-runtime
+          key: termub-lomiri-assets-${{ runner.os }}-${{ hashFiles('termub-assets/manifest.json') }}
           restore-keys: |
-            termdeb-lomiri-assets-${{ runner.os }}-
+            termub-lomiri-assets-${{ runner.os }}-
 
       - name: Setup QEMU for ARM64 emulation
         shell: bash {0}
@@ -87,30 +87,30 @@ jobs:
           echo "========================================="
           echo "Used to run the ARM64 apt toolchain that installs/extracts the"
           echo "Lomiri + Mir payload and compiles the Mir display bridge into the"
-          echo "Debian trixie ARM64 rootfs. The app itself does not use QEMU."
+          echo "Ubuntu 26.04 LTS ARM64 rootfs. The app itself does not use QEMU."
           echo ""
           if ! docker run --privileged --rm --pull=always tonistiigi/binfmt --install arm64; then
             echo "ERROR: QEMU ARM64 emulation is required for the Lomiri desktop build." >&2
             exit 1
           fi
 
-      - name: Prepare base TermDeb assets (provisioned Debian trixie ARM64)
+      - name: Prepare base TermUB assets (provisioned Ubuntu 26.04 LTS ARM64)
         shell: bash {0}
         run: |
           echo "========================================="
-          echo "  Preparing base TermDeb assets"
+          echo "  Preparing base TermUB assets"
           echo "========================================="
-          ./gradlew prepareTermDebAssets -PprovisionRootfs=true --info || {
-            echo "WARNING: prepareTermDebAssets reported an issue; inspecting artifacts..."
+          ./gradlew prepareTermUBAssets -PprovisionRootfs=true --info || {
+            echo "WARNING: prepareTermUBAssets reported an issue; inspecting artifacts..."
           }
 
-          ASSETS_DIR="app/src/main/assets/termdeb-runtime"
-          DEBIAN_TAR=$(ls $ASSETS_DIR/debian/debian-trixie-arm64.tar.* 2>/dev/null | head -1)
-          if [ -z "$DEBIAN_TAR" ]; then
-            echo "ERROR: Debian rootfs asset not produced; cannot continue." >&2
+          ASSETS_DIR="app/src/main/assets/termub-runtime"
+          UBUNTU_TAR=$(ls $ASSETS_DIR/ubuntu/ubuntu-2604-arm64.tar.* 2>/dev/null | head -1)
+          if [ -z "$UBUNTU_TAR" ]; then
+            echo "ERROR: Ubuntu rootfs asset not produced; cannot continue." >&2
             exit 1
           fi
-          echo "Base Debian rootfs: $DEBIAN_TAR"
+          echo "Base Ubuntu rootfs: $UBUNTU_TAR"
 
       - name: Provision Lomiri + Mir into the ARM64 rootfs
         shell: bash {0}
@@ -119,17 +119,17 @@ jobs:
           echo "  Installing Lomiri + Mir (ARM64)"
           echo "========================================="
           set -e
-          ASSETS_DIR="app/src/main/assets/termdeb-runtime"
-          DEBIAN_TAR=$(ls $ASSETS_DIR/debian/debian-trixie-arm64.tar.* 2>/dev/null | head -1)
+          ASSETS_DIR="app/src/main/assets/termub-runtime"
+          UBUNTU_TAR=$(ls $ASSETS_DIR/ubuntu/ubuntu-2604-arm64.tar.* 2>/dev/null | head -1)
 
-          STAGE_DIR="$(mktemp -d /tmp/termdeb-lomiri-rootfs-XXXXXX)"
-          echo "Extracting $DEBIAN_TAR -> $STAGE_DIR"
-          tar -xzf "$DEBIAN_TAR" -C "$STAGE_DIR"
+          STAGE_DIR="$(mktemp -d /tmp/termub-lomiri-rootfs-XXXXXX)"
+          echo "Extracting $UBUNTU_TAR -> $STAGE_DIR"
+          tar -xzf "$UBUNTU_TAR" -C "$STAGE_DIR"
 
-          bash termdeb-assets/prebuilt/provision-desktop.sh "$STAGE_DIR" termdeb-assets/prebuilt/mir-bridge
+          bash termub-assets/prebuilt/provision-desktop.sh "$STAGE_DIR" termub-assets/prebuilt/mir-bridge
 
           echo "Re-packing the desktop-provisioned rootfs..."
-          rm -f "$DEBIAN_TAR"
+          rm -f "$UBUNTU_TAR"
           # Some directories are readable only by root after provisioning from the
           # Docker container (apt/dpkg lock files, ldconfig cache), and some later
           # cleanup runs inside the workflow host can also trip on mode/owner
@@ -148,7 +148,7 @@ jobs:
             find "$STAGE_DIR" -type d -exec chmod a+rx {} + 2>/dev/null || true
             chmod 1777 "$STAGE_DIR/tmp" 2>/dev/null || true
           fi
-          tar -czf "$DEBIAN_TAR" --ignore-failed-read -C "$STAGE_DIR" . || {
+          tar -czf "$UBUNTU_TAR" --ignore-failed-read -C "$STAGE_DIR" . || {
             echo "WARNING: tar reported read errors while re-packing; continuing with the partial archive."
           }
           # Best-effort removal of the staged tree. Several directories/files are
@@ -165,12 +165,12 @@ jobs:
             fi
           }
 
-          echo "Desktop rootfs: $DEBIAN_TAR ($(du -h "$DEBIAN_TAR" | cut -f1))"
+          echo "Desktop rootfs: $UBUNTU_TAR ($(du -h "$UBUNTU_TAR" | cut -f1))"
 
       - name: Stage Lomiri desktop overlay
         shell: bash {0}
         run: |
-          ./gradlew prepareTermDebDesktopAssets --info
+          ./gradlew prepareTermUBDesktopAssets --info
 
       - name: Verify Lomiri desktop assets
         shell: bash {0}
@@ -178,8 +178,8 @@ jobs:
           echo "========================================="
           echo "  Lomiri desktop asset verification"
           echo "========================================="
-          ASSETS_DIR="app/src/main/assets/termdeb-runtime"
-          DESKTOP_DIR="app/src/main/assets/termdeb-desktop"
+          ASSETS_DIR="app/src/main/assets/termub-runtime"
+          DESKTOP_DIR="app/src/main/assets/termub-desktop"
           ERRORS=0
 
           # Base runtime assets must still be present (preserve existing functionality).
@@ -198,9 +198,9 @@ jobs:
 
           # The desktop overlay scripts.
           for CHECK in \
-            "host/termdeb-desktop" \
-            "guest/termdeb-desktop-session" \
-            "termdeb-desktop-version.json"; do
+            "host/termub-desktop" \
+            "guest/termub-desktop-session" \
+            "termub-desktop-version.json"; do
             if [ -f "$DESKTOP_DIR/$CHECK" ]; then
               echo "  desktop/$CHECK: PASS"
             else
@@ -210,17 +210,22 @@ jobs:
           done
 
           # Lomiri/Mir + the compiled bridge must be inside the rootfs.
-          DEBIAN_TAR=$(ls $ASSETS_DIR/debian/debian-trixie-arm64.tar.* 2>/dev/null | head -1)
-          if [ -n "$DEBIAN_TAR" ]; then
-            echo "  Inspecting rootfs: $DEBIAN_TAR"
-            ROOTFS_LIST=$(tar -tzf "$DEBIAN_TAR" 2>/dev/null)
-            if echo "$ROOTFS_LIST" | grep -q "usr/local/bin/termdeb-mir-bridge"; then
-              echo "  rootfs termdeb-mir-bridge: PASS"
+          UBUNTU_TAR=$(ls $ASSETS_DIR/ubuntu/ubuntu-2604-arm64.tar.* 2>/dev/null | head -1)
+          if [ -n "$UBUNTU_TAR" ]; then
+            echo "  Inspecting rootfs: $UBUNTU_TAR"
+            ROOTFS_LIST=$(tar -tzf "$UBUNTU_TAR" 2>/dev/null)
+            if echo "$ROOTFS_LIST" | grep -q "usr/local/bin/termub-egl-probe"; then
+              echo "  rootfs termub-egl-probe: PASS"
             else
-              echo "  rootfs termdeb-mir-bridge: FAIL (missing)"
+              echo "  rootfs termub-egl-probe: note (missing; guest will use llvmpipe fallback)"
+            fi
+            if echo "$ROOTFS_LIST" | grep -q "usr/local/bin/termub-mir-bridge"; then
+              echo "  rootfs termub-mir-bridge: PASS"
+            else
+              echo "  rootfs termub-mir-bridge: FAIL (missing)"
               ERRORS=$((ERRORS + 1))
             fi
-            if echo "$ROOTFS_LIST" | grep -q "etc/termdeb-desktop-provisioned"; then
+            if echo "$ROOTFS_LIST" | grep -q "etc/termub-desktop-provisioned"; then
               echo "  rootfs desktop marker: PASS"
             else
               echo "  rootfs desktop marker: FAIL (missing)"
@@ -240,9 +245,9 @@ jobs:
             for CHECK in \
               'usr/lib/aarch64-linux-gnu/mir/server-platform/server-virtual\.so\.' \
               'usr/lib/aarch64-linux-gnu/mir/server-platform/renderer-egl-generic\.so\.' \
-              'usr/lib/aarch64-linux-gnu/mir/server-platform/input-termdeb-stub\.so' \
-              'usr/local/lib/termdeb-mir-eintr-shim\.so' \
-              'usr/local/bin/termdeb-desktop-session'; do
+              'usr/lib/aarch64-linux-gnu/mir/server-platform/input-termub-stub\.so' \
+              'usr/local/lib/termub-mir-eintr-shim\.so' \
+              'usr/local/bin/termub-desktop-session'; do
               if echo "$ROOTFS_LIST" | grep -qE "^(\./)?${CHECK}"; then
                 echo "  rootfs ${CHECK}: PASS"
               else
@@ -251,7 +256,7 @@ jobs:
               fi
             done
           else
-            echo "  rootfs: FAIL (no Debian rootfs asset)"
+            echo "  rootfs: FAIL (no Ubuntu rootfs asset)"
             ERRORS=$((ERRORS + 1))
           fi
 
@@ -281,7 +286,7 @@ jobs:
 
           APK_DIR_PATH="./app/build/outputs/apk/release"
           APK_VERSION_TAG="$RELEASE_VERSION_NAME-${{ env.PACKAGE_VARIANT }}-lomiri-desktop-github-release"
-          APK_BASENAME_PREFIX="termdeb_lomiri_$APK_VERSION_TAG"
+          APK_BASENAME_PREFIX="termub_lomiri_$APK_VERSION_TAG"
 
           echo "APK_DIR_PATH=$APK_DIR_PATH" >> $GITHUB_ENV
           echo "APK_VERSION_TAG=$APK_VERSION_TAG" >> $GITHUB_ENV
@@ -312,12 +317,12 @@ jobs:
           set -e
 
           # The desktop workflow provisions the rootfs in its own step, but the release
-          # build re-runs :termdeb-assets:prepareTermDebAssets during assembleRelease.
+          # build re-runs :termub-assets:prepareTermUBAssets during assembleRelease.
           # A fallback there used to overwrite the desktop-provisioned tarball with the
-          # raw Debian rootfs, so the APK shipped without Lomiri/Mir and the desktop
+          # raw Ubuntu rootfs, so the APK shipped without Lomiri/Mir and the desktop
           # session aborted with "no Mir server binary found". Verify the artifact that
           # is actually uploaded, not just the intermediate asset directory.
-          # AGP names the release APK termdeb_<version>-<variant>-lomiri-desktop-github-release_universal.apk,
+          # AGP names the release APK termub_<version>-<variant>-lomiri-desktop-github-release_universal.apk,
           # i.e. not after APK_BASENAME_PREFIX (that prefix only names the sha256sums file),
           # so glob the output directory rather than the prefix.
           echo "  APKs in $APK_DIR_PATH:"
@@ -330,11 +335,11 @@ jobs:
           echo "  APK: $APK"
 
           WORK="$(mktemp -d)"
-          ENTRY=$(unzip -Z1 "$APK" | grep -E '^assets/termdeb-runtime/debian/debian-trixie-arm64\.tar($|\.gz$|\.xz$)' | head -1 || true)
+          ENTRY=$(unzip -Z1 "$APK" | grep -E '^assets/termub-runtime/ubuntu/ubuntu-2604-arm64\.tar($|\.gz$|\.xz$)' | head -1 || true)
           if [ -z "$ENTRY" ]; then
-            echo "ERROR: the APK does not embed the Debian rootfs asset" >&2
-            echo "  Debian asset entries found in the APK:" >&2
-            unzip -Z1 "$APK" | grep -i debian >&2 || echo "  (none)" >&2
+            echo "ERROR: the APK does not embed the Ubuntu rootfs asset" >&2
+            echo "  Ubuntu asset entries found in the APK:" >&2
+            unzip -Z1 "$APK" | grep -i ubuntu >&2 || echo "  (none)" >&2
             exit 1
           fi
           echo "  Embedded rootfs entry: $ENTRY"
@@ -349,11 +354,12 @@ jobs:
 
           ERRORS=0
           for CHECK in \
-            usr/local/bin/termdeb-mir-bridge \
-            usr/local/lib/termdeb-mir-eintr-shim.so \
-            usr/local/bin/termdeb-desktop-session \
-            usr/lib/aarch64-linux-gnu/mir/server-platform/input-termdeb-stub.so \
-            etc/termdeb-desktop-provisioned; do
+            usr/local/bin/termub-mir-bridge \
+            usr/local/lib/termub-mir-eintr-shim.so \
+            usr/local/bin/termub-desktop-session \
+            usr/local/bin/termub-egl-probe \
+            usr/lib/aarch64-linux-gnu/mir/server-platform/input-termub-stub.so \
+            etc/termub-desktop-provisioned; do
             if printf '%s\n' "$ROOTFS_LIST" | grep -qxE "(\./)?$CHECK"; then
               echo "  embedded $CHECK: PASS"
             else
@@ -380,7 +386,7 @@ jobs:
       - name: Upload Lomiri desktop APKs
         uses: actions/upload-artifact@v6
         with:
-          name: termdeb-lomiri-desktop-${{ env.PACKAGE_VARIANT }}
+          name: termub-lomiri-desktop-${{ env.PACKAGE_VARIANT }}
           path: |
             ${{ env.APK_DIR_PATH }}/*.apk
             ${{ env.APK_DIR_PATH }}/*sha256sums

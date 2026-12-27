@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — guest CLI (`adb pair`) argument parsing tests.
+ * TermUB ADB bridge — guest CLI (`adb pair`) argument parsing tests.
  *
  * `adb pair HOST:PAIRING_PORT` with an optional code argument (for
  * non-interactive use). Mirrors the C client's parse in adb_client.c:

@@ -52,11 +52,11 @@ import java.util.concurrent.TimeUnit;
 /**
  * Full Lomiri desktop environment rendered through Mir.
  *
- * <p>The heavy lifting happens inside the packaged Debian trixie guest: the
- * {@code termdeb-desktop} host script enters Debian via proot and starts the
- * {@code termdeb-desktop-session} script, which brings up a Mir compositor with a
+ * <p>The heavy lifting happens inside the packaged Ubuntu 26.04 LTS guest: the
+ * {@code termub-desktop} host script enters Ubuntu via proot and starts the
+ * {@code termub-desktop-session} script, which brings up a Mir compositor with a
  * software (egl-generic) renderer on a virtual output, starts the Lomiri shell on it,
- * and runs {@code termdeb-mir-bridge} to pump frames into the shared framebuffer and
+ * and runs {@code termub-mir-bridge} to pump frames into the shared framebuffer and
  * inject injected input.
  *
  * <p>This activity owns the Android side of that bridge: the shared framebuffer is
@@ -73,7 +73,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     public static final String EXTRA_FORCE_TERMINAL = "com.termux.app.desktop.FORCE_TERMINAL";
 
     /** Desktop sessions are background Termux sessions; this name deduplicates them. */
-    private static final String DESKTOP_SESSION_NAME = "termdeb-desktop";
+    private static final String DESKTOP_SESSION_NAME = "termub-desktop";
 
     /**
      * Longest edge the guest renders its desktop at. The compositor is software rendered and
@@ -151,7 +151,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
      * anyway. Stored per the user's last desktop orientation, which is what "loads in the state I
      * left it in" means here.
      */
-    private static final String DESKTOP_PREFS = "termdeb-desktop";
+    private static final String DESKTOP_PREFS = "termub-desktop";
     private static final String PREF_GEOMETRY_WIDTH = "geometry_width";
     private static final String PREF_GEOMETRY_HEIGHT = "geometry_height";
 
@@ -218,7 +218,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
      * follow it.
      */
     private static final int KEY_ROTATE = 106;
-    /** Mir modifier bits the bridge presses around the key (see termdeb-mir-bridge.c). */
+    /** Mir modifier bits the bridge presses around the key (see termub-mir-bridge.c). */
     private static final int MOD_CTRL = 1;
     private static final int MOD_ALT = 2;
     /** How long the compositor gets to turn its output before the desktop is restarted. */
@@ -296,6 +296,16 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
         setContentView(R.layout.activity_lomiri_desktop);
 
+        // Report the real Android GPU renderer/EGL/Vulkan capabilities once per
+        // activity start. This runs on the Android side, where the Mali GPU is
+        // reachable through supported Android APIs. It is independent of the
+        // guest session, so a native GPU bridge can use it later.
+        try {
+            GpuProbe.probe(this);
+        } catch (Throwable t) {
+            Log.w(LOG_TAG, "Android GPU probe failed", t);
+        }
+
         mDefaultExtraKeysRowHeightPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP,
             DEFAULT_EXTRA_KEYS_ROW_DP, getResources().getDisplayMetrics());
 
@@ -320,7 +330,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             mDisplay.startInputServer();
         } catch (IOException e) {
             Log.e(LOG_TAG, "Failed to initialise desktop display bridge", e);
-            Logger.showToast(this, "TermDeb desktop: display bridge failed: " + e.getMessage(), true);
+            Logger.showToast(this, "TermUB desktop: display bridge failed: " + e.getMessage(), true);
             mIsInvalidState = true;
             finish();
             return;
@@ -593,7 +603,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     }
 
     /**
-     * Make sure the Termux bootstrap, the Debian runtime and the Lomiri desktop
+     * Make sure the Termux bootstrap, the Ubuntu runtime and the Lomiri desktop
      * overlay are all present before launching the guest session.
      */
     private void ensureRuntimeAndStartDesktop() {
@@ -601,19 +611,19 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         TermuxInstaller.setupBootstrapIfNeeded(this, () -> {
             if (isFinishing() || mTermuxService == null) return;
 
-            File debianRoot = new File(getFilesDir(), "debian-root");
-            boolean runtimeInstalled = new File(debianRoot, "etc/os-release").isFile();
+            File ubuntuRoot = new File(getFilesDir(), "ubuntu-root");
+            boolean runtimeInstalled = new File(ubuntuRoot, "etc/os-release").isFile();
             Log.i(LOG_TAG, "Runtime state check finished after "
                 + (System.currentTimeMillis() - runtimeCheckStartedAt) + "ms: rootfs=" + runtimeInstalled
-                + " provisioned=" + TermuxInstaller.isDesktopProvisioned(debianRoot)
+                + " provisioned=" + TermuxInstaller.isDesktopProvisioned(ubuntuRoot)
                 + " hostOverlayCurrent=" + TermuxInstaller.isDesktopHostOverlayCurrent(this)
-                + " termDebAssets=" + TermuxInstaller.hasTermDebAssets(this)
+                + " termUbAssets=" + TermuxInstaller.hasTermUBAssets(this)
                 + " desktopAssets=" + TermuxInstaller.hasDesktopAssets(this));
 
-            // The desktop may only start once BOTH the Termux bootstrap and the Debian runtime
-            // (rootfs) are in place. The first session's host script enters Debian through proot, so
+            // The desktop may only start once BOTH the Termux bootstrap and the Ubuntu runtime
+            // (rootfs) are in place. The first session's host script enters Ubuntu through proot, so
             // a session started while the 1.7 GB rootfs is still extracting immediately exits with
-            // "Debian rootfs not found". That exit empties the service's session list, which makes
+            // "Ubuntu rootfs not found". That exit empties the service's session list, which makes
             // TermuxService stop itself (see TermuxService.updateNotification -> requestStopService)
             // and take down the very connection this desktop needs to recover - it then never comes
             // up without the user tapping the terminal to rebind the service. This completion
@@ -626,19 +636,19 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
                 syncSessionToSurface();
             };
 
-            if (!runtimeInstalled && TermuxInstaller.hasTermDebAssets(this)) {
-                TermuxInstaller.installTermDebRuntime(this, installDesktop);
-            } else if (!TermuxInstaller.isDesktopProvisioned(debianRoot) && TermuxInstaller.hasTermDebAssets(this)) {
+            if (!runtimeInstalled && TermuxInstaller.hasTermUBAssets(this)) {
+                TermuxInstaller.installTermUBRuntime(this, installDesktop);
+            } else if (!TermuxInstaller.isDesktopProvisioned(ubuntuRoot) && TermuxInstaller.hasTermUBAssets(this)) {
                 // The installed rootfs came from an APK that shipped a rootfs without the
                 // Lomiri/Mir payload (or its extraction was incomplete). Reinstall the
                 // runtime so the bundled desktop-provisioned rootfs is unpacked; otherwise
                 // the guest session aborts with "no Mir server binary found", because the
-                // extraction step only runs when debian-root is absent.
-                TermuxInstaller.reinstallTermDebRuntime(this, installDesktop);
+                // extraction step only runs when ubuntu-root is absent.
+                TermuxInstaller.reinstallTermUBRuntime(this, installDesktop);
             } else if (!TermuxInstaller.isDesktopHostOverlayCurrent(this) && TermuxInstaller.hasDesktopAssets(this)) {
                 // The guest rootfs already carries the Lomiri/Mir payload (it was provisioned by a
-                // previous desktop build), but the host-side overlay that enters Debian and starts
-                // the session ({@code $PREFIX/bin/termdeb-desktop}) is either missing or left over
+                // previous desktop build), but the host-side overlay that enters Ubuntu and starts
+                // the session ({@code $PREFIX/bin/termub-desktop}) is either missing or left over
                 // from an earlier APK after an upgrade that did not wipe {@code files/}. Install
                 // it from this APK's assets before starting the session: without it the session
                 // cannot start at all (the file the app executes does not exist, which is the
@@ -868,7 +878,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
                 if (!finishing) startSession(gw, gh, false);
                 if (service != null) service.releaseSessionReplacementHold();
             });
-        }, "termdeb-desktop-restart");
+        }, "termub-desktop-restart");
         thread.setDaemon(true);
         thread.start();
     }
@@ -906,7 +916,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             killGuestProcesses();
         }
 
-        File script = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "termdeb-desktop");
+        File script = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "termub-desktop");
         File interpreter = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "bash");
         if (!script.isFile() || !interpreter.isFile()) {
             Log.e(LOG_TAG, "Cannot start the desktop: " + script + " (" + script.isFile()
@@ -949,8 +959,8 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         // into the session (about 400x800 portrait, 800x400 landscape) instead of falling back to
         // the session script's built-in default.
         HashMap<String, String> hostEnv = new HashMap<>();
-        hostEnv.put("TERMDEB_DESKTOP_WIDTH", String.valueOf(gw));
-        hostEnv.put("TERMDEB_DESKTOP_HEIGHT", String.valueOf(gh));
+        hostEnv.put("TERMUB_DESKTOP_WIDTH", String.valueOf(gw));
+        hostEnv.put("TERMUB_DESKTOP_HEIGHT", String.valueOf(gh));
         TermuxSession created = mTermuxService.createTermuxSession(interpreter.getAbsolutePath(),
             new String[]{script.getAbsolutePath()}, null,
             TermuxConstants.TERMUX_HOME_DIR_PATH, false, DESKTOP_SESSION_NAME, hostEnv);
@@ -1138,7 +1148,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
      * compositor, the shell, the shell's helpers and the display bridge.
      *
      * <p>Each pattern is passed to {@code pkill} as an argument instead of being run through a
-     * shell. With {@code sh -c "pkill -f termdeb-mir-bridge; pkill -f lomiri; ..."} the command line
+     * shell. With {@code sh -c "pkill -f termub-mir-bridge; pkill -f lomiri; ..."} the command line
      * of the shell that runs pkill contains *every* one of the patterns, so pkill matched and
      * killed its own parent with the first pattern and none of the remaining kills ever ran
      * (reproduced on the device: the shell died with SIGTERM and the rest of the sequence was
@@ -1163,7 +1173,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         // per-process waitFor measured ~3s on some rotations. Two combined calls cuts
         // that to two walks.
         String[] patterns = {
-            TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/[p]root|termdeb-mir-[b]ridge|termdeb-[d]esktop-session|termdeb-[d]esktop|mir_[d]emo_server",
+            TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/[p]root|termub-mir-[b]ridge|termub-[d]esktop-session|termub-[d]esktop|mir_[d]emo_server",
             "[l]omiri|[b]ox64",
         };
         List<Process> kills = new ArrayList<>(patterns.length);

@@ -20,10 +20,10 @@ import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 
 /**
- * Client side of the TermDeb desktop display bridge.
+ * Client side of the TermUB desktop display bridge.
  *
- * <p>The Lomiri/Mir compositor runs inside the packaged Debian trixie guest. A small
- * guest program ({@code termdeb-mir-bridge}) captures the compositor output with the
+ * <p>The Lomiri/Mir compositor runs inside the packaged Ubuntu 26.04 LTS guest. A small
+ * guest program ({@code termub-mir-bridge}) captures the compositor output with the
  * Wayland {@code wlr-screencopy} protocol and writes raw frames into a shared memory
  * mapped file in the app data directory (which proot bind-mounts into the guest).
  * This class maps that same file from the Android side and hands frames to the
@@ -57,7 +57,7 @@ public final class LomiriDesktopDisplay {
 
     public static final String FB_FILE_NAME = "fb.buf";
     /** Abstract AF_UNIX socket the guest bridge connects to for injected input. */
-    public static final String INPUT_SOCKET_NAME = "termdeb-desktop-input";
+    public static final String INPUT_SOCKET_NAME = "termub-desktop-input";
 
     public static final int MAGIC = 0x42464454;
     public static final int VERSION = 1;
@@ -82,7 +82,7 @@ public final class LomiriDesktopDisplay {
     public static final int STATE_STALLED = 2;
     public static final int STATE_ERROR = 3;
 
-    // Input record layout (little-endian, 24 bytes). Mirrored in termdeb-mir-bridge.c.
+    // Input record layout (little-endian, 24 bytes). Mirrored in termub-mir-bridge.c.
     public static final int INPUT_TYPE_TOUCH = 1;
     public static final int INPUT_TYPE_KEY = 2;
     public static final int INPUT_TYPE_TEXT = 3;
@@ -165,7 +165,7 @@ public final class LomiriDesktopDisplay {
     }
 
     public static File runtimeDir(File appFilesDir) {
-        return new File(appFilesDir, "termdeb-desktop");
+        return new File(appFilesDir, "termub-desktop");
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -674,7 +674,7 @@ public final class LomiriDesktopDisplay {
                     return;
                 }
             }
-        }, "termdeb-desktop-input");
+        }, "termub-desktop-input");
         mInputAcceptThread.setDaemon(true);
         mInputAcceptThread.start();
     }

@@ -11,9 +11,9 @@ ext {
     // Currently supported values are: [ "apt-android-7" "apt-android-5" ]
     packageVariant = System.getenv("TERMUX_PACKAGE_VARIANT") ?: "apt-android-7" // Default: "apt-android-7"
 
-    // TermDeb configuration
-    termdebPackageName = System.getenv("TERMDEB_PACKAGE_ID") ?: project.findProperty('TERMDEB_PACKAGE_ID') ?: 'com.qali.termdeb'
-    termdebAppName = System.getenv("TERMDEB_APP_NAME") ?: project.findProperty('TERMDEB_APP_NAME') ?: 'termdeb'
+    // TermUB configuration
+    termubPackageName = System.getenv("TERMUB_PACKAGE_ID") ?: project.findProperty('TERMUB_PACKAGE_ID') ?: 'com.qali.termub'
+    termubAppName = System.getenv("TERMUB_APP_NAME") ?: project.findProperty('TERMUB_APP_NAME') ?: 'termub'
 }
 
 android {
@@ -21,6 +21,8 @@ android {
     namespace "com.termux"
 
     compileSdk project.properties.compileSdkVersion.toInteger()
+    // Use installed build-tools 36.0.0 (AGP 8.13 default is 35.0.0).
+    buildToolsVersion System.getenv("TERMUB_BUILD_TOOLS_VERSION") ?: "36.0.0"
     ndkVersion = System.getenv("JITPACK_NDK_VERSION") ?: project.properties.ndkVersion
     def appVersionName = System.getenv("TERMUX_APP_VERSION_NAME") ?: ""
     def apkVersionTag = System.getenv("TERMUX_APK_VERSION_TAG") ?: ""
@@ -47,7 +49,7 @@ android {
 
     defaultConfig {
         // applicationId is the Android package name visible to the Play Store and the system
-        applicationId project.ext.termdebPackageName
+        applicationId project.ext.termubPackageName
 
         minSdkVersion project.properties.minSdkVersion.toInteger()
         targetSdkVersion project.properties.targetSdkVersion.toInteger()
@@ -59,14 +61,14 @@ android {
 
         buildConfigField "String", "TERMUX_PACKAGE_VARIANT", "\"" + project.ext.packageVariant + "\"" // Used by TermuxApplication class
 
-        manifestPlaceholders.TERMUX_PACKAGE_NAME = project.ext.termdebPackageName
-        manifestPlaceholders.TERMUX_APP_NAME = project.ext.termdebAppName
-        manifestPlaceholders.TERMUX_API_APP_NAME = "TermDeb:API"
-        manifestPlaceholders.TERMUX_BOOT_APP_NAME = "TermDeb:Boot"
-        manifestPlaceholders.TERMUX_FLOAT_APP_NAME = "TermDeb:Float"
-        manifestPlaceholders.TERMUX_STYLING_APP_NAME = "TermDeb:Styling"
-        manifestPlaceholders.TERMUX_TASKER_APP_NAME = "TermDeb:Tasker"
-        manifestPlaceholders.TERMUX_WIDGET_APP_NAME = "TermDeb:Widget"
+        manifestPlaceholders.TERMUX_PACKAGE_NAME = project.ext.termubPackageName
+        manifestPlaceholders.TERMUX_APP_NAME = project.ext.termubAppName
+        manifestPlaceholders.TERMUX_API_APP_NAME = "TermUB:API"
+        manifestPlaceholders.TERMUX_BOOT_APP_NAME = "TermUB:Boot"
+        manifestPlaceholders.TERMUX_FLOAT_APP_NAME = "TermUB:Float"
+        manifestPlaceholders.TERMUX_STYLING_APP_NAME = "TermUB:Styling"
+        manifestPlaceholders.TERMUX_TASKER_APP_NAME = "TermUB:Tasker"
+        manifestPlaceholders.TERMUX_WIDGET_APP_NAME = "TermUB:Widget"
 
         externalNativeBuild {
             ndkBuild {
@@ -167,10 +169,10 @@ android {
         variant.outputs.all { output ->
             if (variant.buildType.name == "debug") {
                 def abi = output.getFilter(com.android.build.OutputFile.ABI)
-                outputFileName = new File("termdeb_" + (apkVersionTag ? apkVersionTag : project.ext.packageVariant + "-" + "debug") + "_" + (abi ? abi : "universal") + ".apk")
+                outputFileName = new File("termub_" + (apkVersionTag ? apkVersionTag : project.ext.packageVariant + "-" + "debug") + "_" + (abi ? abi : "universal") + ".apk")
             } else if (variant.buildType.name == "release") {
                 def abi = output.getFilter(com.android.build.OutputFile.ABI)
-                outputFileName = new File("termdeb_" + (apkVersionTag ? apkVersionTag : project.ext.packageVariant + "-" + "release") + "_" + (abi ? abi : "universal") + ".apk")
+                outputFileName = new File("termub_" + (apkVersionTag ? apkVersionTag : project.ext.packageVariant + "-" + "release") + "_" + (abi ? abi : "universal") + ".apk")
             }
         }
     }
@@ -302,32 +304,32 @@ afterEvaluate {
         }
     }
 
-    // TermDeb asset preparation is available as an optional task.
-    // Run './gradlew prepareTermDebAssets assembleRelease' to bundle offline Debian/Box64.
+    // TermUB asset preparation is available as an optional task.
+    // Run './gradlew prepareTermUBAssets assembleRelease' to bundle offline Ubuntu/Box64.
     // The base APK builds successfully without it.
 }
 
-// TermDeb offline runtime assets (proot-distro, Debian rootfs, Box64) are prepared by
-// the :termdeb-assets 'prepareTermDebAssets' task. Release builds always run it before
+// TermUB offline runtime assets (proot-distro, Ubuntu rootfs, Box64) are prepared by
+// the :termub-assets 'prepareTermUBAssets' task. Release builds always run it before
 // merging assets so that a plain './gradlew assembleRelease' produces the full offline
 // APK. The task itself is component-wise non-fatal (only Box64 is required), so the
 // build will not fail if an optional asset cannot be produced.
 afterEvaluate {
-    // Wire 'prepareTermDebAssets' (in :termdeb-assets) as a dependency of the release
+    // Wire 'prepareTermUBAssets' (in :termub-assets) as a dependency of the release
     // asset merge task using its task path, so Gradle resolves and configures the
-    // :termdeb-assets project lazily when the dependency graph is built.
+    // :termub-assets project lazily when the dependency graph is built.
     tasks.matching { it.name.startsWith('merge') && it.name.endsWith('ReleaseAssets') }
         .configureEach { task ->
-            task.dependsOn(':termdeb-assets:prepareTermDebAssets')
+            task.dependsOn(':termub-assets:prepareTermUBAssets')
         }
 
     // Stage the Lomiri desktop overlay (host entry point + guest session script) before
     // assets are merged, for every variant. Without this a build packs whatever copy was
-    // last staged by hand, so changes to termdeb-assets/config/termdeb-desktop-session
+    // last staged by hand, so changes to termub-assets/config/termub-desktop-session
     // never reach the device - a guest-session fix can sit in the tree while the APK
     // still ships the old script. The task only copies two small files, so it is cheap.
     tasks.matching { it.name.startsWith('merge') && it.name.endsWith('Assets') }
         .configureEach { task ->
-            task.dependsOn(':termdeb-assets:prepareTermDebDesktopAssets')
+            task.dependsOn(':termub-assets:prepareTermUBDesktopAssets')
         }
 }

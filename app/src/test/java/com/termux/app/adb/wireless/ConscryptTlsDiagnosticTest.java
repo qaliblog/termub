@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — Conscrypt TLS diagnostic (CI-only).
+ * TermUB ADB bridge — Conscrypt TLS diagnostic (CI-only).
  *
  * This sandbox is aarch64 and org.conscrypt:conscrypt-openjdk-uber ships no
  * aarch64 native, so the TLS loopback tests can only execute on CI (x86_64).
@@ -48,7 +48,7 @@ public class ConscryptTlsDiagnosticTest {
         KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
         gen.initialize(2048);
         KeyPair kp = gen.generateKeyPair();
-        X509Certificate cert = MiniCert.generate("termdeb-diag",
+        X509Certificate cert = MiniCert.generate("termub-diag",
             (java.security.interfaces.RSAPublicKey) kp.getPublic(), kp.getPrivate());
 
         AtomicReference<Throwable> serverError = new AtomicReference<>();

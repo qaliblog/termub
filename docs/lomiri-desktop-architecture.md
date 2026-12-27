@@ -1,7 +1,7 @@
-# TermDeb Lomiri Desktop (Mir display path)
+# TermUB Lomiri Desktop (Mir display path)
 
-This document describes the Lomiri desktop build of TermDeb: how the desktop is
-packaged into the APK, how Lomiri runs inside the Debian trixie guest, and how
+This document describes the Lomiri desktop build of TermUB: how the desktop is
+packaged into the APK, how Lomiri runs inside the Ubuntu 26.04 LTS guest, and how
 Mir's output reaches the Android app surface **without** using VNC or any other
 remote-desktop protocol.
 
@@ -10,33 +10,33 @@ remote-desktop protocol.
 | Area | Change |
 | --- | --- |
 | CI | New `.github/workflows/lomiri_desktop_build.yml`. The existing `debug_build.yml` is untouched. |
-| Assets | New `prepareTermDebDesktopAssets` Gradle task; new `lomiri-desktop` manifest section; new `provision-desktop.sh`. |
-| Guest runtime | New `termdeb-desktop` (host), `termdeb-desktop-session` (guest) and `termdeb-mir-bridge`. |
+| Assets | New `prepareTermUBDesktopAssets` Gradle task; new `lomiri-desktop` manifest section; new `provision-desktop.sh`. |
+| Guest runtime | New `termub-desktop` (host), `termub-desktop-session` (guest) and `termub-mir-bridge`. |
 | Android app | New `LomiriDesktopActivity` (+ `LomiriDesktopView`, `LomiriDesktopDisplay`, `LomiriDesktopExtraKeys`) and `activity_lomiri_desktop.xml`. |
 | Mini-keyboard | Unchanged. `view_terminal_toolbar_extra_keys.xml` and `ExtraKeysView` are reused verbatim, pinned to the bottom. |
 
-The original terminal build, the Debian trixie userspace and the Box64 x86_64
+The original terminal build, the Ubuntu 26.04 LTS userspace and the Box64 x86_64
 layer are untouched. The desktop overlay lives under its own asset directory
-(`app/src/main/assets/termdeb-desktop`) and is only produced by the desktop
+(`app/src/main/assets/termub-desktop`) and is only produced by the desktop
 workflow, so the base APK is unchanged.
 
 ## Architecture
 
 ```
-┌──────────────────────────── Android app (com.qali.termdeb) ─────────────────────────────┐
+┌──────────────────────────── Android app (com.qali.termub) ─────────────────────────────┐
 │  LomiriDesktopActivity                                                                   │
 │    ├── LomiriDesktopView (SurfaceView)   ← presents Mir frames                            │
 │    │      └── LomiriDesktopDisplay       ← mmaps shared framebuffer, owns input socket    │
 │    └── ExtraKeysView (existing mini-keyboard, UNCHANGED, pinned at the bottom)             │
 └───────────────────────────────────────────┬───────────────────────────────────────────────┘
-                                             │  files/termdeb-desktop/  (bind-mounted guest)
-┌──────────────── Debian trixie rootfs, proot (no root required) ────────────────────────────┐
-│  termdeb-desktop (host)  ──proot──▶  termdeb-desktop-session (guest)                        │
+                                             │  files/termub-desktop/  (bind-mounted guest)
+┌──────────────── Ubuntu 26.04 LTS rootfs, proot (no root required) ────────────────────────────┐
+│  termub-desktop (host)  ──proot──▶  termub-desktop-session (guest)                        │
 │        ├── OUTER Mir server: mir:virtual output + mir:egl-generic software rendering        │
 │        ├── Lomiri shell = its own Mir server (qtmir "mirserver" QPA), nested on the outer   │
 │        │     server through mir:wayland (MIR_SERVER_WAYLAND_HOST)                            │
-│        └── termdeb-mir-bridge                                                               │
-│               ├── wlr-screencopy  → pixels → /run/termdeb/fb.buf (shared framebuffer)       │
+│        └── termub-mir-bridge                                                               │
+│               ├── wlr-screencopy  → pixels → /run/termub/fb.buf (shared framebuffer)       │
 │               └── abstract AF_UNIX socket ← input records ← Android app                     │
 │                     └── Wayland virtual keyboard/pointer → injected into the outer server   │
 └─────────────────────────────────────────────────────────────────────────────────────────────┘
@@ -46,7 +46,7 @@ workflow, so the base APK is unchanged.
 
 Inside proot there is no DRM/KMS device and no GPU, so Mir cannot drive a real
 output. Mir's `mir:virtual` display platform provides an offscreen output and
-`mir:egl-generic` renders it in software (llvmpipe).
+`mir:egl-generic` uses hardware EGL when the guest EGL probe (`termub-egl-probe`) reports a real renderer and `/dev/dri` exposes a node; otherwise the session logs the fallback and renders with Mesa llvmpipe. On stock Android the proot guest normally has no Mali device node, so llvmpipe is the actual fallback today. The Android app probes its own GPU stack separately with `GpuProbe` and presents frames through Android's hardware-accelerated Canvas.
 
 Lomiri cannot render on that platform directly. `lomiri --mode=full-shell` always
 selects qtmir's `mirserver` QPA - the shell *is* a Mir server, and it ignores the
@@ -121,7 +121,7 @@ the touch record's `code` field, so the bridge presses `BTN_RIGHT` instead of
 
 ### Framebuffer format
 
-`LomiriDesktopDisplay.java` and `termdeb-mir-bridge.c` share this header
+`LomiriDesktopDisplay.java` and `termub-mir-bridge.c` share this header
 (little-endian, 32 bytes) at the start of `fb.buf`. Pixels are `Bitmap`-order
 RGBA (what `Bitmap.copyPixelsFromBuffer` expects); the bridge converts from the
 Wayland `ARGB8888` layout (`B,G,R,A`) and flips the frame vertically, because Mir
@@ -178,18 +178,18 @@ u32 modifiers bit0=ctrl, bit1=alt, bit2=shift
 # Desktop APK (needs Docker + QEMU ARM64; heavy)
 # Handled by .github/workflows/lomiri_desktop_build.yml, or locally:
 
-# 1. base assets (provisioned Debian trixie ARM64 rootfs)
-./gradlew prepareTermDebAssets -PprovisionRootfs=true
+# 1. base assets (provisioned Ubuntu 26.04 LTS ARM64 rootfs)
+./gradlew prepareTermUBAssets -PprovisionRootfs=true
 
 # 2. desktop-provision the rootfs (installs Lomiri + Mir, builds the bridge)
 STAGE=$(mktemp -d)
-DEBIAN_TAR=$(ls app/src/main/assets/termdeb-runtime/debian/debian-trixie-arm64.tar.* | head -1)
-tar -xzf "$DEBIAN_TAR" -C "$STAGE"
-bash termdeb-assets/prebuilt/provision-desktop.sh "$STAGE" termdeb-assets/prebuilt/mir-bridge
-rm -f "$DEBIAN_TAR"; tar -czf "$DEBIAN_TAR" -C "$STAGE" .
+UBUNTU_TAR=$(ls app/src/main/assets/termub-runtime/ubuntu/ubuntu-2604-arm64.tar.* | head -1)
+tar -xzf "$UBUNTU_TAR" -C "$STAGE"
+bash termub-assets/prebuilt/provision-desktop.sh "$STAGE" termub-assets/prebuilt/mir-bridge
+rm -f "$UBUNTU_TAR"; tar -czf "$UBUNTU_TAR" -C "$STAGE" .
 
 # 3. stage the overlay and build
-./gradlew prepareTermDebDesktopAssets
+./gradlew prepareTermUBDesktopAssets
 ./gradlew assembleRelease
 ```
 
@@ -197,18 +197,18 @@ rm -f "$DEBIAN_TAR"; tar -czf "$DEBIAN_TAR" -C "$STAGE" .
 
 | Path | Purpose |
 | --- | --- |
-| `$PREFIX/bin/termdeb-desktop` | Host entry point; enters Debian and starts the session. |
-| guest `/usr/local/bin/termdeb-desktop-session` | Brings up Mir, Lomiri and the bridge. |
-| guest `/usr/local/bin/termdeb-mir-bridge` | Captures Mir frames and injects input. |
-| `files/termdeb-desktop/runtime/bridge.log` | Producer log: capture progress/errors, read by the app for its status notice. |
-| guest `.../mir/server-platform/input-termdeb-stub.so` | Mir input platform (`termdeb:input-stub`). |
-| guest `/usr/local/lib/termdeb-mir-eintr-shim.so` | EINTR shim preloaded into the Lomiri shell (nested-Wayland `poll()`). |
-| `files/termdeb-desktop/fb.buf` | Shared framebuffer (bind-mounted to `/run/termdeb`). |
-| abstract `termdeb-desktop-input` | Input socket owned by the app. |
+| `$PREFIX/bin/termub-desktop` | Host entry point; enters Ubuntu and starts the session. |
+| guest `/usr/local/bin/termub-desktop-session` | Brings up Mir, Lomiri and the bridge. |
+| guest `/usr/local/bin/termub-mir-bridge` | Captures Mir frames and injects input. |
+| `files/termub-desktop/runtime/bridge.log` | Producer log: capture progress/errors, read by the app for its status notice. |
+| guest `.../mir/server-platform/input-termub-stub.so` | Mir input platform (`termub:input-stub`). |
+| guest `/usr/local/lib/termub-mir-eintr-shim.so` | EINTR shim preloaded into the Lomiri shell (nested-Wayland `poll()`). |
+| `files/termub-desktop/fb.buf` | Shared framebuffer (bind-mounted to `/run/termub`). |
+| abstract `termub-desktop-input` | Input socket owned by the app. |
 
 ## Guest requirements the session depends on
 
-Mir 2.20 in Debian trixie splits its platforms into per-platform packages and
+Mir 2.25.2 in Ubuntu 26.04 LTS splits its platforms into per-platform packages and
 `mir-demos`/`mir_demo_server` depends on none of them, so provisioning installs
 them explicitly (see `provision-desktop.sh`):
 
@@ -217,9 +217,9 @@ them explicitly (see `provision-desktop.sh`):
 | `mir:virtual` (offscreen output) | `mir-platform-graphics-virtual` | `server-virtual.so.*` |
 | `mir:egl-generic` (software rendering) | `mir-platform-rendering-egl-generic` | `renderer-egl-generic.so.*` |
 | `mir:wayland` (nested server) | `mir-platform-graphics-wayland` | `graphics-wayland.so.*` |
-| `termdeb:input-stub` | built at provisioning time | `input-termdeb-stub.so` |
+| `termub:input-stub` | built at provisioning time | `input-termub-stub.so` |
 
-The input platform is ours because the guest has no usable stock one: Debian's
+The input platform is ours because the guest has no usable stock one: Ubuntu's
 only input platform (`mir-platform-input-evdev10`) needs udev and `/dev/input`,
 and the bridge injects all input over Wayland anyway. Mir resolves platform entry
 points with `dlvsym()` under an ABI version symbol (e.g.
@@ -282,7 +282,7 @@ The remaining gap is the *session* itself: no logind, so no login and no session
 list (the shell logs `Invalid session path`), and no systemd user session, so the
 indicators and apps have to be started by hand. The shell only accepts a client it
 can identify, which it does by reading the client's `/proc/<pid>/cmdline` and its
-environment for `APP_ID` - the guest has `/proc` bind-mounted by `termdeb-desktop`
+environment for `APP_ID` - the guest has `/proc` bind-mounted by `termub-desktop`
 for exactly that reason.
 
 That authorisation step cannot be exercised in the local verification sandbox (its
@@ -314,10 +314,10 @@ Verified against the ARM64 rootfs binaries (no device), by running the shipped
 guest session script end to end in a chroot on an aarch64 host:
 
 * `mir_demo_server` starts on `mir:virtual` + `mir:egl-generic` +
-  `termdeb:input-stub` and creates `wayland-0`;
+  `termub:input-stub` and creates `wayland-0`;
 * the Lomiri shell starts, selects `mir:wayland` as its display platform, gets a
   display sink for its screen, and creates its own socket (`wayland-1`);
-* `termdeb-mir-bridge` attaches to the outer server, captures with
+* `termub-mir-bridge` attaches to the outer server, captures with
   wlr-screencopy and writes real frames into `fb.buf`. A known-colour test client
   was captured correctly, i.e. the frame is neither vertically flipped nor
   colour-channel swapped. What the shell actually draws is described under
@@ -327,7 +327,7 @@ guest session script end to end in a chroot on an aarch64 host:
   the bridge reports no capture error, and the session reports frames reaching
   the framebuffer;
 * the capture watchdog was exercised by forcing the timeout down
-  (`TERMDEB_DESKTOP_CAPTURE_TIMEOUT_MS=1` and `=20`): the bridge abandoned
+  (`TERMUB_DESKTOP_CAPTURE_TIMEOUT_MS=1` and `=20`): the bridge abandoned
   unanswered requests, re-attached to the compositor over a thousand times
   without a crash or a leaked frame mapping, marked the stalled state, and still
   captured real frames whenever the timeout allowed a request to complete.
@@ -338,7 +338,7 @@ guest session script end to end in a chroot on an aarch64 host:
 The desktop cannot be silently black any more; every layer reports what it is
 doing:
 
-* the session script logs `Waiting for the first frame in /run/termdeb/fb.buf...`
+* the session script logs `Waiting for the first frame in /run/termub/fb.buf...`
   and then either `Desktop frames are flowing (frame N); the Android view is
   receiving them.` or, after 30 s without a frame, a `WARNING: no desktop frame
   reached ...` line followed by the tail of `bridge.log`. It also warns when the
@@ -372,7 +372,7 @@ Failure modes that have been seen on a device, and what they meant:
   request (fixed: version-aware, after `buffer_done` on v3 and immediately after
   `buffer` on v1/v2), or the compositor never answered a request. The latter is
   now bounded: a capture request that is not answered within 10 s
-  (`TERMDEB_DESKTOP_CAPTURE_TIMEOUT_MS`) is abandoned, the connection is
+  (`TERMUB_DESKTOP_CAPTURE_TIMEOUT_MS`) is abandoned, the connection is
   re-established and the request is re-issued, and after three consecutive stalls
   the header is marked stalled. A request Mir never answers - e.g. because it
   never composed a frame - used to leave the bridge idle forever with the app on a

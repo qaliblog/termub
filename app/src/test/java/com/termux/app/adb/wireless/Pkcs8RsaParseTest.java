@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — PKCS#8 RSA (n, e) extraction tests (plain JVM).
+ * TermUB ADB bridge — PKCS#8 RSA (n, e) extraction tests (plain JVM).
  *
  * WirelessTls.pkcs8RsaModulusExponent exists because neither
  * RSAPrivateCrtKey casts nor KeyFactory.getKeySpec(RSAPrivateCrtKeySpec.class)

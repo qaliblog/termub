@@ -1,7 +1,7 @@
-# TermDeb Transparent ADB Bridge — Architecture Report
+# TermUB Transparent ADB Bridge — Architecture Report
 
 Status: reference design for the implemented bridge (`docs/`), version 1.0.
-Scope: TermDeb `com.qali.termdeb`, Android 15 / API 35 target, no root, no Magisk,
+Scope: TermUB `com.qali.termub`, Android 15 / API 35 target, no root, no Magisk,
 no USB, no cloud. Version 1.1 adds real network transports (`adb connect host:port`)
 to remote adbds: legacy TCP/IP ADB is fully supported. Version 1.2 adds Android 11+
 Wireless Debugging: REAL pairing (`adb pair HOST:PAIRING_PORT`, SPAKE2 over TLS 1.3
@@ -11,22 +11,22 @@ See §4.9.
 
 ---
 
-## 1. Existing TermDeb architecture (inspection results)
+## 1. Existing TermUB architecture (inspection results)
 
 ### 1.1 Modules and build
 
 | Module | Role |
 |---|---|
-| `:app` | Application (`com.qali.termdeb`), namespace `com.termux`. AGP **8.13.2**, Gradle JVM args 4 GB, `compileSdkVersion=36`, `targetSdkVersion=28` (property; request targets API 35 — build does not depend on targetSdk for the bridge), `minSdk=21`, NDK `29.0.14206865`, `ndkBuild` external native build for `libtermux-bootstrap`. |
+| `:app` | Application (`com.qali.termub`), namespace `com.termux`. AGP **8.13.2**, Gradle JVM args 4 GB, `compileSdkVersion=36`, `targetSdkVersion=28` (property; request targets API 35 — build does not depend on targetSdk for the bridge), `minSdk=21`, NDK `29.0.14206865`, `ndkBuild` external native build for `libtermux-bootstrap`. |
 | `:termux-shared` | Shared constants (`TermuxConstants`), shell env, am socket server, logging. Includes its own NDK code (`local-socket.cpp` for `termux-am`). |
 | `:terminal-emulator` | `TerminalSession`, `JNI` (package-private) → `libtermux.so` built from `terminal-emulator/src/main/jni/termux.c`: `open("/dev/ptmx")`, `grantpt/unlockpt/ptsname_r`, `fork` + child-side PTY attach, `execv`. |
 | `:terminal-view` | Terminal rendering (`TerminalView`, text selection, gestures). |
-| `:termdeb-assets` | Gradle task `prepareTermDebAssets`: downloads/provisions Debian 24.04 arm64 rootfs, proot 5.1.107.91, proot-distro 5.7.0, Box64 0.4.5 (local patched build), x86_64 glibc libs; stages everything into `app/src/main/assets/termdeb-runtime/` (gitignored, generated at build time). |
+| `:termub-assets` | Gradle task `prepareTermUBAssets`: downloads/provisions Ubuntu 24.04 arm64 rootfs, proot 5.1.107.91, proot-distro 5.7.0, Box64 0.4.5 (local patched build), x86_64 glibc libs; stages everything into `app/src/main/assets/termub-runtime/` (gitignored, generated at build time). |
 
 Key facts:
 
 - Package name / prefix paths derive from `TermuxConstants` at runtime, with
-  `/data/data/com.qali.termdeb/files/usr` as the effective `$PREFIX`.
+  `/data/data/com.qali.termub/files/usr` as the effective `$PREFIX`.
 - `AndroidManifest.xml`: `sharedUserId="${TERMUX_PACKAGE_NAME}"`, permissions include
   `INTERNET`, `FOREGROUND_SERVICE`, `WAKE_LOCK`, `MANAGE_EXTERNAL_STORAGE`,
   `READ_LOGS`, `DUMP`, `REQUEST_INSTALL_PACKAGES`, `WRITE_SECURE_SETTINGS`
@@ -39,37 +39,37 @@ Key facts:
   `$PREFIX/var/run/termux-am/am.sock`; the bridge reuses the same "app-owned socket in
   $PREFIX" pattern).
 
-### 1.2 How Debian is launched (host side)
+### 1.2 How Ubuntu is launched (host side)
 
-`TermuxInstaller.installTermDebShellScripts()` writes `$PREFIX/bin/termdeb-debian`
+`TermuxInstaller.installTermUBShellScripts()` writes `$PREFIX/bin/termub-ubuntu`
 (shebang = fork's own bash):
 
 1. Guest re-entry guard (`/etc/os-release` + uid 0 → exec login shell).
 2. Rootfs existence check → fallback to native shell.
-3. First-start provisioning via `termdeb-provision` through proot (systemd, dbus,
-   ca-certificates, locales; marker `/etc/termdeb-provisioned`).
-4. Box64 env exports; optional native-mode attempt (`termdeb-native`, needs real root —
-   unavailable normally); SDK discovery (`termdeb-wrap64 --print-sdk-roots`); transparent
-   Box64 wrap refresh + `termdeb-wrapd` inotify watcher (host side).
+3. First-start provisioning via `termub-provision` through proot (systemd, dbus,
+   ca-certificates, locales; marker `/etc/termub-provisioned`).
+4. Box64 env exports; optional native-mode attempt (`termub-native`, needs real root —
+   unavailable normally); SDK discovery (`termub-wrap64 --print-sdk-roots`); transparent
+   Box64 wrap refresh + `termub-wrapd` inotify watcher (host side).
 5. Creates `$HOME/.profile` sourcing `~/.bashrc` (the "sourcing at shell startup"
    feature of commit `822c2cd`).
 6. `exec proot --link2symlink --kill-on-exit --root-id --cwd=/root
    -b /dev -b /proc -b /sys -b $HOME:/root -b $HOME/storage:/mnt/storage
    -b /storage/emulated/0:/sdcard -b $PREFIX/tmp:/tmp -b $PREFIX/tmp/shm:/dev/shm
    -b $BOX64:/usr/local/bin/box64 -b $PREFIX/etc/resolv.conf:/etc/resolv.conf
-   -r $TERMDEB_UROOT /usr/bin/env -i … /bin/bash --login`
+   -r $TERMUB_UROOT /usr/bin/env -i … /bin/bash --login`
 
-So the guest root is `$APP_DIR/files/debian-root`, the guest sees `/root` = host `$HOME`,
+So the guest root is `$APP_DIR/files/ubuntu-root`, the guest sees `/root` = host `$HOME`,
 `/tmp` = host `$PREFIX/tmp` (shared IPC location), and the host bash/PATH are
-`$PREFIX/bin/*`. `TERMDEB_PATHS` in the installer encodes these path rules for scripts.
+`$PREFIX/bin/*`. `TERMUB_PATHS` in the installer encodes these path rules for scripts.
 
 ### 1.3 Process spawning / terminal
 
 - Interactive sessions: `TermuxService.createTermuxSession()` → `TermuxSession.execute()`
   → `terminal-emulator` `TerminalSession` → `JNI.createSubprocess` (libtermux.so) which
   opens `/dev/ptmx`, forks, sets the slave as stdio of the child, `execv`s
-  `$PREFIX/bin/login -p -l $PREFIX/bin/termdeb-shell-wrapper` (login chain ends in the
-  proot'd Debian bash).
+  `$PREFIX/bin/login -p -l $PREFIX/bin/termub-shell-wrapper` (login chain ends in the
+  proot'd Ubuntu bash).
 - Background tasks: `AppShell` with `TermuxShellUtils.setupProcessArgs`
   (`$PREFIX/bin/login -p ...`) via `ProcessBuilder`.
 - Environment: `TermuxShellEnvironment` builds `TERMUX_*`, `PATH`,
@@ -121,7 +121,7 @@ The bridge operates **only** within a normal app's capabilities:
   No ADB authentication is required for localhost connections — same trust boundary as
   Google's ADB on the device itself (adbd trusts an authorized host; here the "host" is
   the same app sandbox).
-- The agent inside Debian must never learn it is inside TermDeb through `adb`'s
+- The agent inside Ubuntu must never learn it is inside TermUB through `adb`'s
   behavior: no invented command names, normal exit codes, normal error strings.
 
 ---
@@ -132,7 +132,7 @@ Reference: AOSP `platform/packages/modules/adb` (cloned locally during design;
 docs/dev/services.md, docs/dev/sync.md, shell_protocol.h, file_sync_protocol.h,
 daemon/services.cpp, client/commandline.cpp, client/adb_install.cpp, adb.h).
 
-### 3.1 Client ↔ server (what `/usr/bin/adb` in Debian must speak)
+### 3.1 Client ↔ server (what `/usr/bin/adb` in Ubuntu must speak)
 
 - Server listens on `127.0.0.1:5037` (configurable via `ANDROID_ADB_SERVER_PORT`).
 - Request: 4 hex length prefix + service string (`%04x` format).
@@ -283,9 +283,9 @@ commands must fail with realistic error text/exit status, never silently.
 ### 4.1 Topology
 
 ```
-┌─────────────────────────────── Android app process (TermDeb) ───────────────────────────┐
+┌─────────────────────────────── Android app process (TermUB) ───────────────────────────┐
 │  TermuxApplication.onCreate()                                                           │
-│      └─ TermdebAdbBridge.start(context)  (foreground-hosted, app-owned thread)          │
+│      └─ TermubAdbBridge.start(context)  (foreground-hosted, app-owned thread)          │
 │           └─ AdbServer (Java, package com.termux.app.adb)                               │
 │                ├─ listens 127.0.0.1:5037                                                │
 │                ├─ host services: version/devices/features/track/transport/forward/reverse│
@@ -298,7 +298,7 @@ commands must fail with realistic error text/exit status, never silently.
 │                     └─ forward listeners (tcp:/local:) + reverse listeners              │
 └─────────────▲───────────────────────────────────────────────────────────────────────────┘
               │ TCP 127.0.0.1:5037 (loopback only)
-┌─────────────┴──────────────── Debian/PRoot guest ───────────────────────────────────────┐
+┌─────────────┴──────────────── Ubuntu/PRoot guest ───────────────────────────────────────┐
 │  /usr/bin/adb  (C99, static, Box64-free)                                                │
 │    • speaks the client↔server smart protocol to the bridge server                       │
 │    • full client surface: devices[-l], shell (v2, raw, pty, escape, winsize),           │
@@ -317,7 +317,7 @@ commands must fail with realistic error text/exit status, never silently.
 - The **client** is a small static C binary placed in the guest rootfs as
   `/usr/bin/adb` (guest PATH). It does not link anything beyond libc. It runs under
   proot transparently (no ptrace tricks needed: plain sockets and syscalls).
-- No change to `termdeb-debian` launch flags is required; the guest reaches the host
+- No change to `termub-ubuntu` launch flags is required; the guest reaches the host
   server over 127.0.0.1 (same network namespace as the host app; proot does not
   namespace the network).
 
@@ -340,7 +340,7 @@ commands must fail with realistic error text/exit status, never silently.
 
 | Class | Responsibility |
 |---|---|
-| `TermdebAdbBridge` | App-lifecycle glue: start/stop, port acquisition, log tagging, restart on failure. |
+| `TermubAdbBridge` | App-lifecycle glue: start/stop, port acquisition, log tagging, restart on failure. |
 | `AdbServer` | Accept loop on `127.0.0.1:5037`; per-connection smart protocol state machine (hex4 requests, OKAY/FAIL, query payloads, service handoff). |
 | `HostServices` | `host:version` (41), `host:devices[-l]` (one device `emulator-5554\tdevice` — serial configurable), `host:track-devices` (streaming), `host:features`, transport selection, `host:kill`, `host:get-serialno/state/devpath`, `server-status` minimal. |
 | `ForwardRegistry` | `forward`/`reverse`/`list-forward`/`killforward` bookkeeping + listener threads for `tcp:` and `local:` endpoints; `norebind`; connect-through to device-side endpoints or shell services (`tcp:<port>` remote = connect to that port in the *device/netns* = same loopback; `local:<path>` = UNIX socket connect, with `localabstract:` prefix mapping). |
@@ -353,11 +353,11 @@ commands must fail with realistic error text/exit status, never silently.
 
 ### 4.4 Client (C) component map — guest `/usr/bin/adb`
 
-Single file `adb_client.c` (+ header) built by the `:termdeb-assets` gradle task
+Single file `adb_client.c` (+ header) built by the `:termub-assets` gradle task
 (host arm64 gcc cross-compile via NDK when available, else native gcc for local
 testing), statically linked, installed to
-`debian-root/usr/bin/adb` with mode 0755 (installer re-installs it from assets on
-every app start, like the other termdeb runtime binaries).
+`ubuntu-root/usr/bin/adb` with mode 0755 (installer re-installs it from assets on
+every app start, like the other termub runtime binaries).
 
 - argv parser mirroring `client/commandline.cpp` ordering: global options
   `-a -d -e -s -t -H -P -L -N`, then subcommands.
@@ -374,7 +374,7 @@ every app start, like the other termdeb runtime binaries).
   `* daemon not running; starting now at tcp:5037` and starts the server **in the
   background via a dedicated `-L`-aware spawn of itself**, then retries (matches
   Google's client behavior; the "server" it spawns is the Java bridge's own
-  `adb fork-server` bootstrap stub that pokes `TermdebAdbBridge.start()` through the
+  `adb fork-server` bootstrap stub that pokes `TermubAdbBridge.start()` through the
   app's am-socket protocol, then exits).
 
   Simplification (documented deviation): the client's `start-server` detects the
@@ -400,10 +400,10 @@ every app start, like the other termdeb runtime binaries).
 
 - `adb devices` → client connects 5037 → `000e` `host:devices` → OKAY → payload
   `emulator-5554\tdevice\n` (hex4) → client prints header + line.
-- `adb shell pm list packages | grep termdeb` → `shell,v2,raw:pm list packages` (no
+- `adb shell pm list packages | grep termub` → `shell,v2,raw:pm list packages` (no
   TERM var, stdin not a tty) → server: `pm` handler builds the list from
   `PackageManager.getInstalledPackages`, v2 stdout packet(s), exit packet `0`.
-- `adb shell` (interactive, from the Debian bash) → `shell,v2,TERM=xterm-256color,pty:`
+- `adb shell` (interactive, from the Ubuntu bash) → `shell,v2,TERM=xterm-256color,pty:`
   → server allocates PTY (AdbPty), forks `/system/bin/sh`; winsize packets flow from
   the client's terminal; the agent gets a real device-like shell (uid = app's own,
   honest).
@@ -434,13 +434,13 @@ every app start, like the other termdeb runtime binaries).
 ### 4.7 Files added by the implementation
 
 ```
-termdeb-assets/prebuilt/adb/                  (new; gitignored build output + committed build script)
+termub-assets/prebuilt/adb/                  (new; gitignored build output + committed build script)
   build-adb-client.sh                         cross/native build entry for the C client
 app/src/main/cpp/adb/adb_client.c             the ADB client (single translation unit)
 app/src/main/cpp/adb/adb_client.h             shared protocol constants
 app/src/main/cpp/adb/Android.mk               ndkBuild module `libadb_client` → executable `adb`
 app/src/main/java/com/termux/app/adb/
-  TermdebAdbBridge.java                       app lifecycle glue
+  TermubAdbBridge.java                       app lifecycle glue
   AdbServer.java                              smart-protocol server
   HostServices.java                           host: services
   DeviceServices.java                         device service dispatch
@@ -473,7 +473,7 @@ app/src/main/java/com/termux/app/fragments/settings/AdbPreferencesFragment.java 
 app/src/main/res/xml/adb_preferences.xml
 app/src/test/java/com/termux/app/adb/remote/  JVM tests incl. fake-adbd integration
 app/src/main/java/com/termux/app/TermuxInstaller.java   (+ extraction/install of adb client & server class check)
-app/src/main/java/com/termux/app/TermuxApplication.java (+ TermdebAdbBridge.start(this))
+app/src/main/java/com/termux/app/TermuxApplication.java (+ TermubAdbBridge.start(this))
 docs/adb-bridge-architecture.md               this document
 ```
 
@@ -494,7 +494,7 @@ docs/adb-bridge-architecture.md               this document
   rejection, `FakeSecureAdbd` (no-AUTH CNXN inside TLS) connect/disconnect, store
   persistence, and `DeviceListWirelessTest` for `adb devices`/`-s` integration.
 - On-device manual verification matrix: every command listed in the request §"Primary
-  objective" from inside Debian with the official semantics checked (exit codes, stream
+  objective" from inside Ubuntu with the official semantics checked (exit codes, stream
   separation, `-t/-T/-x`, winsize resize in `adb shell` under `vi`-like programs,
   `push/pull` directory recursion + mtime, streamed install output lines, forward
   round-trip with a guest TCP listener, reverse with host listener, `logcat -d`,
@@ -536,7 +536,7 @@ Security properties:
 - The pairing code travels only over the loopback smart socket into the app
   (`host:pair:<addr>` service + hex4-framed second message); it is never a
   file, argv entry, env var, or log line on either side.
-- Nothing pairing-related is written to the Debian rootfs. The RSA private key
+- Nothing pairing-related is written to the Ubuntu rootfs. The RSA private key
   stays in app-private storage (`AdbKeyStore`); the TLS cert derives from it
   (persisted in `files/adb/`, owner-only); `WirelessDeviceStore` persists only
   GUID/host/port/result — never the code, never keys.
@@ -547,7 +547,7 @@ Security properties:
 Known limitations (honest):
 
 - Pairing requires the user to read the 6-digit code from the device's
-  "Pair device with pairing code" dialog; TermDeb cannot enable Wireless
+  "Pair device with pairing code" dialog; TermUB cannot enable Wireless
   Debugging or open that dialog itself (no public API).
 - The pairing exchange never reveals the Wireless Debugging ADB port (the
   pairing socket is a separate, short-lived endpoint), so a fresh pairing is
@@ -565,7 +565,7 @@ Known limitations (honest):
   Settings.Global.ADB_WIFI_ENABLED (AdbService's settings observer) — the
   "Wi-Fi required" rule is Settings-UI policy, and adbd's TLS server binds
   any interface. With WRITE_SECURE_SETTINGS (declared in the manifest,
-  granted via `adb shell pm grant`), TermDeb sets the setting directly,
+  granted via `adb shell pm grant`), TermUB sets the setting directly,
   keeps mobile data untouched, reads the resulting port from
   `service.adb.tls.port`, and never fabricates success: without the grant
   the action returns the exact grant command instead.
@@ -583,6 +583,6 @@ Known limitations (honest):
    sync v1/v2-stat, install sessions, forwards, command handlers.
 3. Wiring — `TermuxApplication` starts the bridge; installer extracts the client binary
    into the guest rootfs (`/usr/bin/adb`) and the native ABI directory; gradle wires the
-   NDK executable into assets; `termdeb-version.json` documents the component.
+   NDK executable into assets; `termub-version.json` documents the component.
 4. Verification — compile the C client natively; JVM-level protocol tests; on-device
    matrix left to the user (documented above).

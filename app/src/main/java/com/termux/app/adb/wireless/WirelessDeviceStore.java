@@ -1,8 +1,8 @@
 /*
- * TermDeb ADB bridge — persistence for paired Wireless Debugging devices.
+ * TermUB ADB bridge — persistence for paired Wireless Debugging devices.
  *
  * After a successful pairing the device replies with a GUID (adb_wifi.cpp
- * writes it to adb_known_hosts on a workstation). TermDeb persists the GUID
+ * writes it to adb_known_hosts on a workstation). TermUB persists the GUID
  * plus the last-seen Wireless Debugging address/port so the Settings UI and
  * the auto-reconnect logic can find the device again across app restarts.
  *
@@ -25,7 +25,7 @@ import java.util.Set;
 /** Paired-device registry backed by app-private SharedPreferences. */
 public final class WirelessDeviceStore {
 
-    private static final String PREFS = "termdeb_adb_wireless.xml";
+    private static final String PREFS = "termub_adb_wireless.xml";
     private static final String KEY_DEVICES = "paired_guids";
     private static final String PREFIX = "device.";
 

@@ -78,13 +78,13 @@ public class TermuxShellEnvironment extends AndroidShellEnvironment {
         environment.put(ENV_HOME, TermuxConstants.TERMUX_HOME_DIR_PATH);
         environment.put(ENV_PREFIX, TermuxConstants.TERMUX_PREFIX_DIR_PATH);
 
-        // TermDeb Debian session configuration
-        // When TERMDEB_DEFAULT_SESSION is set to "debian", the login shell wrapper
-        // will automatically enter the Debian ARM64 environment via proot-distro.
-        environment.put("TERMDEB_DEFAULT_SESSION", "debian");
-        environment.put("TERMDEB_HOST_SHELL", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash");
+        // TermUB Ubuntu session configuration
+        // When TERMUB_DEFAULT_SESSION is set to "ubuntu", the login shell wrapper
+        // will automatically enter the Ubuntu ARM64 environment via proot-distro.
+        environment.put("TERMUB_DEFAULT_SESSION", "ubuntu");
+        environment.put("TERMUB_HOST_SHELL", TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash");
 
-        // proot (bundled with the TermDeb offline runtime) was compiled with the default
+        // proot (bundled with the TermUB offline runtime) was compiled with the default
         // "com.termux" prefix hardcoded, so its loader path and tmp dir must be overridden
         // to point at this fork's own prefix, otherwise execve() of guest binaries fails.
         environment.put("PROOT_LOADER", TermuxConstants.TERMUX_LIBEXEC_PREFIX_DIR_PATH + "/proot/loader");
@@ -140,22 +140,22 @@ public class TermuxShellEnvironment extends AndroidShellEnvironment {
     }
 
     /**
-     * Override login shell binaries to prioritize TermDeb shell wrapper.
-     * When termdeb-shell-wrapper is installed in $PREFIX/bin/, it will be
-     * selected as the default login shell, which automatically enters Debian.
+     * Override login shell binaries to prioritize TermUB shell wrapper.
+     * When termub-shell-wrapper is installed in $PREFIX/bin/, it will be
+     * selected as the default login shell, which automatically enters Ubuntu.
      *
-     * The termdeb-shell-wrapper checks TERMDEB_DEFAULT_SESSION and routes
-     * to proot-distro debian if set.
+     * The termub-shell-wrapper checks TERMUB_DEFAULT_SESSION and routes
+     * to proot-distro ubuntu if set.
      */
     @NonNull
     @Override
     public String[] getLoginShellBinaries() {
         String[] baseBinaries = super.getLoginShellBinaries();
-        // Prepend TermDeb Debian entry point
-        String[] termdebBinaries = new String[baseBinaries.length + 1];
-        termdebBinaries[0] = "termdeb-shell-wrapper";
-        System.arraycopy(baseBinaries, 0, termdebBinaries, 1, baseBinaries.length);
-        return termdebBinaries;
+        // Prepend TermUB Ubuntu entry point
+        String[] termubBinaries = new String[baseBinaries.length + 1];
+        termubBinaries[0] = "termub-shell-wrapper";
+        System.arraycopy(baseBinaries, 0, termubBinaries, 1, baseBinaries.length);
+        return termubBinaries;
     }
 
     @NonNull

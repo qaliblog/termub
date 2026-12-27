@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 
 <!DOCTYPE resources [
-    <!ENTITY TERMUX_PACKAGE_NAME "com.qali.termdeb">
-    <!ENTITY TERMUX_APP_NAME "TermDeb">
-    <!ENTITY TERMUX_API_APP_NAME "TermDeb:API">
-    <!ENTITY TERMUX_BOOT_APP_NAME "TermDeb:Boot">
-    <!ENTITY TERMUX_FLOAT_APP_NAME "TermDeb:Float">
-    <!ENTITY TERMUX_STYLING_APP_NAME "TermDeb:Styling">
-    <!ENTITY TERMUX_TASKER_APP_NAME "TermDeb:Tasker">
-    <!ENTITY TERMUX_WIDGET_APP_NAME "TermDeb:Widget">
+    <!ENTITY TERMUX_PACKAGE_NAME "com.qali.termub">
+    <!ENTITY TERMUX_APP_NAME "TermUB">
+    <!ENTITY TERMUX_API_APP_NAME "TermUB:API">
+    <!ENTITY TERMUX_BOOT_APP_NAME "TermUB:Boot">
+    <!ENTITY TERMUX_FLOAT_APP_NAME "TermUB:Float">
+    <!ENTITY TERMUX_STYLING_APP_NAME "TermUB:Styling">
+    <!ENTITY TERMUX_TASKER_APP_NAME "TermUB:Tasker">
+    <!ENTITY TERMUX_WIDGET_APP_NAME "TermUB:Widget">
     ]>
 
 <resources>

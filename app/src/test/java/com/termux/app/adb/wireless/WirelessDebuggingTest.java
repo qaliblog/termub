@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — Android 11+ Wireless Debugging tests.
+ * TermUB ADB bridge — Android 11+ Wireless Debugging tests.
  *
  * The pairing tests run the REAL protocol end-to-end over loopback TLS:
  * the production PairingConnection (client) against FakePairingServer
@@ -65,14 +65,14 @@ public class WirelessDebuggingTest {
         PairingConnection.Result result = PairingConnection.pair(
             "127.0.0.1", mPairServer.port, CODE.getBytes("US-ASCII"),
             () -> mPairServer.serverCert, () -> mPairServer.serverKey,
-            "BASE64KEY termdeb@termdeb\0", 10_000);
+            "BASE64KEY termub@termub\0", 10_000);
 
         assertNotNull(result);
         assertEquals("adb-T0F0B0G0-fake", result.deviceGuid);
         assertTrue("server must have decrypted the client's PeerInfo",
             mPairServer.awaitClientInfo(5000));
         assertEquals("client must present the pubkey line as its PeerInfo",
-            "BASE64KEY termdeb@termdeb",
+            "BASE64KEY termub@termub",
             new String(mPairServer.receivedKeyLine.get(), "US-ASCII"));
         assertNull("no failure on the device side, got: " + mPairServer.failureDetail(),
             mPairServer.failureDetail());
@@ -87,7 +87,7 @@ public class WirelessDebuggingTest {
             PairingConnection.pair("127.0.0.1", mPairServer.port,
                 CODE.getBytes("US-ASCII"),
                 () -> mPairServer.serverCert, () -> mPairServer.serverKey,
-                "BASE64KEY termdeb@termdeb\0", 10_000);
+                "BASE64KEY termub@termub\0", 10_000);
             fail("pairing with a wrong code must not succeed");
         } catch (PairingConnection.PairingException e) {
             assertTrue("failure must be the honest wrong-code verdict, got: "

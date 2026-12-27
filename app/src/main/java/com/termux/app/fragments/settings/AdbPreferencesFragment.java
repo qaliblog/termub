@@ -19,14 +19,14 @@ import androidx.preference.PreferenceManager;
 import androidx.preference.SwitchPreferenceCompat;
 
 import com.termux.R;
-import com.termux.app.adb.TermdebAdbBridge;
+import com.termux.app.adb.TermubAdbBridge;
 import com.termux.app.adb.remote.AdbKeyStore;
 import com.termux.app.adb.remote.AdbSettingsStore;
 import com.termux.app.adb.remote.AdbTransportManager;
 import com.termux.app.adb.remote.RemoteDevice;
 
 /**
- * ADB &amp; Wireless Debugging section inside the existing TermDeb settings
+ * ADB &amp; Wireless Debugging section inside the existing TermUB settings
  * screen (spec §7). Not a separate activity — a normal sub-screen fragment,
  * styled like every other preferences fragment in the app.
  *

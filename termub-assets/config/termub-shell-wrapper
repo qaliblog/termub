@@ -1,0 +1,94 @@
+#!/bin/bash
+# termub-shell-wrapper - Default login shell for TermUB
+#
+# This is the default shell launched by TermUB terminal sessions.
+# It automatically enters the Ubuntu ARM64 environment via proot-distro.
+#
+# Architecture:
+#   TermUB Android app
+#        ↓
+#   TerminalSession (this script as login shell)
+#        ↓
+#   termub-ubuntu (proot, Ubuntu ARM64 environment)
+#        ↓
+#   Ubuntu bash shell
+#        ↓
+#   ARM64 ELF → native execution
+#   x86_64 ELF → Box64 transparent execution
+#
+# termub-ubuntu is RUN (not exec'd) so that when the proot session ends the
+# wrapper can act on it:
+#   - 'termub-host' from inside Ubuntu writes ~/.termub-host → drop into the
+#     native TermUB host shell.
+#   - 'termub-storage' from inside Ubuntu writes ~/.termub-storage → run the
+#     host termub-storage (shows the Android storage permission dialog) and
+#     drop into the native TermUB host shell.
+#   - a plain 'exit' from Ubuntu still closes the session.
+#
+# Copyright (c) TermUB Contributors
+# SPDX-License-Identifier: MIT
+
+# If bash was invoked with -c (command execution), just run it directly
+# This handles cases like TermUB executing scripts
+if [ "$1" = "-c" ] || [ "$#" -gt 0 ]; then
+    exec /bin/bash "$@"
+fi
+
+# Set the TERMUB_DEFAULT_SESSION flag
+export TERMUB_DEFAULT_SESSION="ubuntu"
+export TERMUB_HOST_SHELL="${PREFIX:-/data/data/com.qali.termub/files/usr}/bin/bash"
+TERMUB_PREFIX="${PREFIX:-/data/data/com.qali.termub/files/usr}"
+TERMUB_APP_DIR="${TERMUB_PREFIX%/files/usr}"
+TERMUB_HOME="${TERMUB_APP_DIR}/files/home"
+
+# Shell startup: source the user's ~/.bashrc so aliases/functions/exports
+# are applied every session. A login shell alone reads ~/.profile, not
+# ~/.bashrc - so, mirroring Ubuntu's default, create a ~/.profile that
+# sources it (only if the user has no .profile/.bash_profile of their own).
+if [ -f "${TERMUB_HOME}/.bashrc" ] && \
+   [ ! -f "${TERMUB_HOME}/.profile" ] && \
+   [ ! -f "${TERMUB_HOME}/.bash_profile" ]; then
+    cat > "${TERMUB_HOME}/.profile" <<'TERMUB_PROFILE_EOF'
+# ~/.profile: executed by login shells. Source ~/.bashrc (Ubuntu default).
+if [ -n "$BASH_VERSION" ] && [ -f "$HOME/.bashrc" ]; then
+    . "$HOME/.bashrc"
+fi
+TERMUB_PROFILE_EOF
+fi
+
+# Check if the termub-ubuntu entry point exists and is executable
+TERMUB_UBUNTU_BIN="${TERMUB_PREFIX}/bin/termub-ubuntu"
+if [ -x "${TERMUB_UBUNTU_BIN}" ]; then
+    # Run it, not exec: act on how the Ubuntu session ended.
+    "${TERMUB_UBUNTU_BIN}"
+    status="$?"
+
+    # termub-storage was requested from inside Ubuntu: run it now (shows the
+    # storage permission dialog) and then drop into the native shell.
+    if [ -f "${TERMUB_HOME}/.termub-storage" ]; then
+        rm -f "${TERMUB_HOME}/.termub-storage"
+        if [ -x "${TERMUB_PREFIX}/bin/termub-storage" ]; then
+            "${TERMUB_PREFIX}/bin/termub-storage"
+        fi
+        exec "${TERMUB_PREFIX}/bin/bash" --login
+    fi
+
+    # termub-host was requested from inside Ubuntu: drop into native shell.
+    if [ -f "${TERMUB_HOME}/.termub-host" ]; then
+        rm -f "${TERMUB_HOME}/.termub-host"
+        exec "${TERMUB_PREFIX}/bin/bash" --login
+    fi
+
+    # Plain 'exit' from Ubuntu: close the session like before.
+    exit "$status"
+fi
+
+# Fallback: try proot-distro directly
+PROOT_DISTRO="${TERMUB_PREFIX}/bin/proot-distro"
+if [ -x "${PROOT_DISTRO}" ]; then
+    exec "${PROOT_DISTRO}" login ubuntu
+fi
+
+# Last resort: drop to native shell
+echo "TermUB: Ubuntu entry point not found, starting native shell."
+exec "${TERMUB_PREFIX}/bin/bash" --login

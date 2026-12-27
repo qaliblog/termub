@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 final class AdbServer {
 
-    private static final String LOG_TAG = TermdebAdbBridge.LOG_TAG;
+    private static final String LOG_TAG = TermubAdbBridge.LOG_TAG;
 
     private final int mPort;
     private final HostServices mHostServices;
@@ -36,7 +36,7 @@ final class AdbServer {
         try {
             mServerSocket = new ServerSocket(mPort, 16, InetAddress.getByName("127.0.0.1"));
         } catch (IOException e) {
-            TermdebAdbBridge.logError(LOG_TAG,
+            TermubAdbBridge.logError(LOG_TAG,
                 "Cannot bind 127.0.0.1:" + mPort + ": " + e.getMessage());
             return false;
         }
@@ -44,7 +44,7 @@ final class AdbServer {
         mAcceptThread = new Thread(this::acceptLoop, "adb-server-accept");
         mAcceptThread.setDaemon(true);
         mAcceptThread.start();
-        TermdebAdbBridge.logInfo(LOG_TAG, "ADB bridge server listening on 127.0.0.1:" + mPort);
+        TermubAdbBridge.logInfo(LOG_TAG, "ADB bridge server listening on 127.0.0.1:" + mPort);
         return true;
     }
 
@@ -60,7 +60,7 @@ final class AdbServer {
                 // host:kill closes the listener deliberately; log only the
                 // unexpected failures.
                 if (mRunning && !HostServices.isShutdownCaused()) {
-                    TermdebAdbBridge.logWarn(LOG_TAG, "accept() failed: " + e.getMessage());
+                    TermubAdbBridge.logWarn(LOG_TAG, "accept() failed: " + e.getMessage());
                 }
                 break;
             }
@@ -73,7 +73,7 @@ final class AdbServer {
             socket.setTcpNoDelay(true);
             mHostServices.handleSmartProtocol(socket);
         } catch (Exception e) {
-            TermdebAdbBridge.logDebug(LOG_TAG, "Connection handler error: " + e);
+            TermubAdbBridge.logDebug(LOG_TAG, "Connection handler error: " + e);
         } finally {
             try {
                 socket.close();
@@ -96,7 +96,7 @@ final class AdbServer {
             mAcceptThread = null;
         }
         ForwardRegistry.killAllListeners();
-        TermdebAdbBridge.logInfo(LOG_TAG, "ADB bridge server stopped");
+        TermubAdbBridge.logInfo(LOG_TAG, "ADB bridge server stopped");
     }
 
     boolean isRunning() {

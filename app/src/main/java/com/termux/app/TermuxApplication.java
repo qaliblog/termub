@@ -4,7 +4,7 @@ import android.app.Application;
 import android.content.Context;
 
 import com.termux.BuildConfig;
-import com.termux.app.adb.TermdebAdbBridge;
+import com.termux.app.adb.TermubAdbBridge;
 import com.termux.shared.errors.Error;
 import com.termux.shared.logger.Logger;
 import com.termux.shared.termux.TermuxBootstrap;
@@ -20,7 +20,7 @@ import com.termux.shared.termux.theme.TermuxThemeUtils;
 
 public class TermuxApplication extends Application {
 
-    private static final String LOG_TAG = "TermDebApplication";
+    private static final String LOG_TAG = "TermUBApplication";
 
     public void onCreate() {
         super.onCreate();
@@ -67,9 +67,9 @@ public class TermuxApplication extends Application {
         }
 
         // Start the transparent ADB bridge server (127.0.0.1:5037) so adb
-        // clients inside the Debian/PRoot guest can reach the host immediately.
+        // clients inside the Ubuntu/PRoot guest can reach the host immediately.
         try {
-            TermdebAdbBridge.start(context);
+            TermubAdbBridge.start(context);
         } catch (Throwable t) {
             // The bridge must never take the app down; guest adb clients then
             // see standard connection-refused behavior.

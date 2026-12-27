@@ -10,7 +10,7 @@ import java.util.Map;
 
 /**
  * `cmd package install-*` session emulation backed by the real Android
- * PackageInstaller API (API 21+, every device TermDeb runs on).
+ * PackageInstaller API (API 21+, every device TermUB runs on).
  *
  * The streamed-install line protocol matches real `cmd package`:
  *   create  -> "Success [<sessionId>]" or "Error: ..." (+ "Exception: ...")
@@ -29,7 +29,7 @@ import java.util.Map;
  */
 final class PackageManagerService {
 
-    private static final String LOG_TAG = TermdebAdbBridge.LOG_TAG;
+    private static final String LOG_TAG = TermubAdbBridge.LOG_TAG;
 
     /** Install sessions keyed by id; the bridge serves one client at a time. */
     private static final Map<Integer, SessionState> sSessions = new HashMap<>();

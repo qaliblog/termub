@@ -5,6 +5,7 @@ android {
     namespace = "com.termux.shared"
 
     compileSdk project.properties.compileSdkVersion.toInteger()
+    buildToolsVersion "36.0.0"
     ndkVersion = System.getenv("JITPACK_NDK_VERSION") ?: project.properties.ndkVersion
 
     dependencies {

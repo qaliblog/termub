@@ -1,7 +1,7 @@
 /*
- * TermDeb ADB bridge - guest ADB client.
+ * TermUB ADB bridge - guest ADB client.
  *
- * /usr/bin/adb inside the TermDeb Debian (PRoot) guest. Speaks Google's ADB
+ * /usr/bin/adb inside the TermUB Ubuntu (PRoot) guest. Speaks Google's ADB
  * smart protocol to the app-owned server (127.0.0.1:5037) and reproduces the
  * official client's observable behavior: service strings, output text, exit
  * codes, interactive shell handling (raw mode, escape char, window size),
@@ -268,7 +268,7 @@ static void debug_print(const char* fmt, ...) {
 
 /* Ensure a server is running; prints Google's daemon messages. Returns 0 when
  * the server is reachable. The server itself is app-owned; starting it means
- * waiting for TermdebAdbBridge to (re)bind. */
+ * waiting for TermubAdbBridge to (re)bind. */
 static int ensure_server(void) {
     int fd = socket_connect_server();
     if (fd >= 0) {
@@ -1785,7 +1785,7 @@ static int cmd_wait_for_device(const char* state) {
 
 static void usage(FILE* out) {
     fprintf(out,
-        "TermDeb ADB (compatible with Android Debug Bridge)\n"
+        "TermUB ADB (compatible with Android Debug Bridge)\n"
         "\n"
         "global options:\n"
         " -a                       listen on all network interfaces (ignored)\n"

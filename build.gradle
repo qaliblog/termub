@@ -16,7 +16,7 @@ allprojects {
     }
 }
 
-// TermDeb offline mode property
+// TermUB offline mode property
 ext {
-    termdebOffline = project.hasProperty('termdebOffline') ? project.property('termdebOffline').toBoolean() : false
+    termubOffline = project.hasProperty('termubOffline') ? project.property('termubOffline').toBoolean() : false
 }

@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — real network ADB transport to a remote adbd.
+ * TermUB ADB bridge — real network ADB transport to a remote adbd.
  *
  * Connects to an Android device's adbd over TCP (legacy `adb tcpip 5555` /
  * "ADB over TCP") exactly like the official client's network transports do:
@@ -258,7 +258,7 @@ public final class RemoteDevice implements Closeable {
             }
             writePacket(AdbPacket.of(AdbPacket.A_AUTH,
                 AdbPacket.ADB_AUTH_RSAPUBLICKEY, 0,
-                pair.getAndroidPubkeyLine("termdeb")));
+                pair.getAndroidPubkeyLine("termub")));
             mSentPublicKey = true;
         } catch (IOException e) {
             throw e;

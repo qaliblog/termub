@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — mDNS discovery for Wireless Debugging.
+ * TermUB ADB bridge — mDNS discovery for Wireless Debugging.
  *
  * Android 11+ adbd advertises (daemon/mdns.cpp, adb_mdns.h):
  *   - _adb-tls-pairing._tcp  while a pairing dialog is open
@@ -18,7 +18,7 @@ import android.content.Context;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 
-import com.termux.app.adb.TermdebAdbBridge;
+import com.termux.app.adb.TermubAdbBridge;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -82,7 +82,7 @@ public final class WirelessDiscovery {
             java.util.Collections.synchronizedList(new ArrayList<>());
         NsdManager nsd = (NsdManager) context.getSystemService(Context.NSD_SERVICE);
         if (nsd == null) {
-            TermdebAdbBridge.logWarn("WirelessDiscovery", "NsdManager unavailable");
+            TermubAdbBridge.logWarn("WirelessDiscovery", "NsdManager unavailable");
             return found;
         }
         CountDownLatch done = new CountDownLatch(2);
@@ -107,7 +107,7 @@ public final class WirelessDiscovery {
 
                 @Override
                 public void onStartDiscoveryFailed(String serviceType, int errorCode) {
-                    TermdebAdbBridge.logWarn("WirelessDiscovery",
+                    TermubAdbBridge.logWarn("WirelessDiscovery",
                         "discovery start failed for " + serviceType + ": " + errorCode);
                     swept.countDown();
                 }
@@ -148,7 +148,7 @@ public final class WirelessDiscovery {
                 }
             });
         } catch (Exception e) {
-            TermdebAdbBridge.logWarn("WirelessDiscovery",
+            TermubAdbBridge.logWarn("WirelessDiscovery",
                 "discovery threw for " + type + ": " + e.getClass().getSimpleName());
             swept.countDown();
         }

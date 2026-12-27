@@ -346,10 +346,10 @@ public final class TermuxConstants {
      * Termux and its plugin app and package names and urls.
      */
 
-    /** TermDeb app name */
-    public static final String TERMUX_APP_NAME = "TermDeb"; // TermDeb: TermDeb
-    /** TermDeb package name - the Android applicationId */
-    public static final String TERMUX_PACKAGE_NAME = "com.qali.termdeb"; // TermDeb: com.qali.termdeb
+    /** TermUB app name */
+    public static final String TERMUX_APP_NAME = "TermUB"; // TermUB: TermUB
+    /** TermUB package name - the Android applicationId */
+    public static final String TERMUX_PACKAGE_NAME = "com.qali.termub"; // TermUB: com.qali.termub
     /** Termux GitHub repo name */
     public static final String TERMUX_GITHUB_REPO_NAME = "termux-app"; // Default: "termux-app"
     /** Termux GitHub repo url */

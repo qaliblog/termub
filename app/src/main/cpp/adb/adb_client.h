@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge - shared client constants.
+ * TermUB ADB bridge - shared client constants.
  *
  * Wire formats verified against AOSP platform/packages/modules/adb:
  *   - docs/dev/services.md  (smart protocol, host/device services)
@@ -7,8 +7,8 @@
  *   - shell_protocol.h      (shell v2 packet ids)
  *   - file_sync_protocol.h  (sync ids and structs)
  */
-#ifndef TERMDEB_ADB_CLIENT_H
-#define TERMDEB_ADB_CLIENT_H
+#ifndef TERMUB_ADB_CLIENT_H
+#define TERMUB_ADB_CLIENT_H
 
 #include <stdint.h>
 
@@ -57,4 +57,4 @@
 /* Device serial reported by the bridge server. */
 #define ADB_BRIDGE_SERIAL "emulator-5554"
 
-#endif /* TERMDEB_ADB_CLIENT_H */
+#endif /* TERMUB_ADB_CLIENT_H */

@@ -19,7 +19,7 @@ import java.io.OutputStream;
  */
 final class ShellRunner {
 
-    private static final String LOG_TAG = TermdebAdbBridge.LOG_TAG;
+    private static final String LOG_TAG = TermubAdbBridge.LOG_TAG;
 
     private final DeviceCommandHandlers mHandlers = new DeviceCommandHandlers();
 
@@ -86,14 +86,14 @@ final class ShellRunner {
         // load flag first so callers get the null -> pipe fallback instead of
         // the connection thread dying mid-protocol.
         if (!AdbPty.isLoaded()) {
-            TermdebAdbBridge.logWarn(LOG_TAG, "PTY unavailable: libadbpty not loaded");
+            TermubAdbBridge.logWarn(LOG_TAG, "PTY unavailable: libadbpty not loaded");
             return null;
         }
         int[] result = AdbPty.nativeForkPty(
             new String[] {"/system/bin/sh", "-c", command},
             defaultEnvironment(term), rows, cols);
         if (result == null || result[0] < 0) {
-            TermdebAdbBridge.logWarn(LOG_TAG, "PTY fork failed: "
+            TermubAdbBridge.logWarn(LOG_TAG, "PTY fork failed: "
                 + (result == null ? "jni" : ("errno " + -result[0])));
             return null;
         }

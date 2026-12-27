@@ -36,7 +36,7 @@ import java.util.List;
  */
 final class ForwardRegistry {
 
-    private static final String LOG_TAG = TermdebAdbBridge.LOG_TAG;
+    private static final String LOG_TAG = TermubAdbBridge.LOG_TAG;
 
     private static final Object sLock = new Object();
     private static final List<Forward> sForwards = new ArrayList<>();
@@ -105,7 +105,7 @@ final class ForwardRegistry {
             try {
                 f = new Forward(reverse, local, remote, serial);
             } catch (IOException e) {
-                TermdebAdbBridge.logWarn(LOG_TAG,
+                TermubAdbBridge.logWarn(LOG_TAG,
                     "forward " + local + " failed: " + e.getMessage());
                 if (errorOut != null) {
                     errorOut.append(e.getMessage() == null ? "bind failed" : e.getMessage());
@@ -231,7 +231,7 @@ final class ForwardRegistry {
                 try {
                     pump(mListener.accept());
                 } catch (IOException e) {
-                    if (mRunning) TermdebAdbBridge.logDebug(LOG_TAG,
+                    if (mRunning) TermubAdbBridge.logDebug(LOG_TAG,
                         "forward accept ended: " + e.getMessage());
                     break;
                 }

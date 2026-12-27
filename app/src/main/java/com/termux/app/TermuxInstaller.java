@@ -402,21 +402,21 @@ public final class TermuxInstaller {
 
 
     /*
-     * TermDeb offline runtime installation.
-     * These methods handle extraction of bundled Debian rootfs, proot-distro,
+     * TermUB offline runtime installation.
+     * These methods handle extraction of bundled Ubuntu rootfs, proot-distro,
      * Box64, and other offline runtime components from the APK assets.
      */
 
-    private static final String TERMDEB_ASSETS_DIR = "termdeb-runtime";
-    private static final String TERMDEB_VERSION_FILE = TERMDEB_ASSETS_DIR + "/config/termdeb-version.json";
-    private static final String TERMDEB_BOOTSTRAP_DIR = TERMDEB_ASSETS_DIR + "/bootstrap";
-    private static final String TERMDEB_PROOT_DIR = TERMDEB_ASSETS_DIR + "/proot";
-    private static final String TERMDEB_DEBIAN_DIR = TERMDEB_ASSETS_DIR + "/debian";
-    private static final String TERMDEB_BOX64_DIR = TERMDEB_ASSETS_DIR + "/box64";
-    private static final String TERMDEB_ADB_DIR = TERMDEB_ASSETS_DIR + "/adb";
-    private static final String TERMDEB_BOX64_LIBS_DIR = TERMDEB_ASSETS_DIR + "/box64-libs";
-    private static final String TERMDEB_PROOT_DISTRO_DIR = TERMDEB_ASSETS_DIR + "/proot-distro";
-    private static final String TERMDEB_CONFIG_DIR = TERMDEB_ASSETS_DIR + "/config";
+    private static final String TERMUB_ASSETS_DIR = "termub-runtime";
+    private static final String TERMUB_VERSION_FILE = TERMUB_ASSETS_DIR + "/config/termub-version.json";
+    private static final String TERMUB_BOOTSTRAP_DIR = TERMUB_ASSETS_DIR + "/bootstrap";
+    private static final String TERMUB_PROOT_DIR = TERMUB_ASSETS_DIR + "/proot";
+    private static final String TERMUB_UBUNTU_DIR = TERMUB_ASSETS_DIR + "/ubuntu";
+    private static final String TERMUB_BOX64_DIR = TERMUB_ASSETS_DIR + "/box64";
+    private static final String TERMUB_ADB_DIR = TERMUB_ASSETS_DIR + "/adb";
+    private static final String TERMUB_BOX64_LIBS_DIR = TERMUB_ASSETS_DIR + "/box64-libs";
+    private static final String TERMUB_PROOT_DISTRO_DIR = TERMUB_ASSETS_DIR + "/proot-distro";
+    private static final String TERMUB_CONFIG_DIR = TERMUB_ASSETS_DIR + "/config";
 
     /**
      * Lomiri desktop overlay bundled only by the Lomiri desktop build variant.
@@ -424,22 +424,22 @@ public final class TermuxInstaller {
      * original terminal build: a base APK simply has no such directory and
      * {@link #hasDesktopAssets(Context)} returns {@code false}.
      */
-    private static final String TERMDEB_DESKTOP_ASSETS_DIR = "termdeb-desktop";
-    private static final String TERMDEB_DESKTOP_VERSION_FILE = TERMDEB_DESKTOP_ASSETS_DIR + "/termdeb-desktop-version.json";
+    private static final String TERMUB_DESKTOP_ASSETS_DIR = "termub-desktop";
+    private static final String TERMUB_DESKTOP_VERSION_FILE = TERMUB_DESKTOP_ASSETS_DIR + "/termub-desktop-version.json";
 
     /**
-     * Shared path definitions for the TermDeb shell scripts. NOTE: paths derive from
+     * Shared path definitions for the TermUB shell scripts. NOTE: paths derive from
      * $PREFIX instead of ${ANDROID_DATA:-...}: Android always sets ANDROID_DATA=/data,
      * so the fallback would never trigger and paths would resolve under /data instead
      * of the app's data directory.
      */
-    private static final String TERMDEB_PATHS =
-        "TERMDEB_PREFIX=\"${PREFIX:-/data/data/com.qali.termdeb/files/usr}\"\n" +
-        "TERMDEB_APP_DIR=\"${TERMDEB_PREFIX%/files/usr}\"\n" +
-        "TERMDEB_HOME=\"${TERMDEB_APP_DIR}/files/home\"\n" +
-        "TERMDEB_UROOT=\"${TERMDEB_APP_DIR}/files/debian-root\"\n" +
-        "PROOT=\"${TERMDEB_PREFIX}/bin/proot\"\n" +
-        "BOX64=\"${TERMDEB_PREFIX}/bin/box64\"";
+    private static final String TERMUB_PATHS =
+        "TERMUB_PREFIX=\"${PREFIX:-/data/data/com.qali.termub/files/usr}\"\n" +
+        "TERMUB_APP_DIR=\"${TERMUB_PREFIX%/files/usr}\"\n" +
+        "TERMUB_HOME=\"${TERMUB_APP_DIR}/files/home\"\n" +
+        "TERMUB_UROOT=\"${TERMUB_APP_DIR}/files/ubuntu-root\"\n" +
+        "PROOT=\"${TERMUB_PREFIX}/bin/proot\"\n" +
+        "BOX64=\"${TERMUB_PREFIX}/bin/box64\"";
 
     /**
      * Real-root detection for the shell scripts. Must NOT use `command -v su`: the
@@ -448,8 +448,8 @@ public final class TermuxInstaller {
      * every session try (and fail) native mode. Only uid 0 or a known Android root
      * daemon/binary counts as real root.
      */
-    private static final String TERMDEB_HAS_ROOT_FN =
-        "termdeb_has_root() {\n" +
+    private static final String TERMUB_HAS_ROOT_FN =
+        "termub_has_root() {\n" +
         "  [ \"$(id -u)\" = \"0\" ] && return 0\n" +
         "  for p in /system/bin/su /system/xbin/su /sbin/su /vendor/bin/su /system/bin/magisk /data/adb/magisk/magisk /data/adb/ksu/bin/ksud; do\n" +
         "    [ -x \"$p\" ] && return 0\n" +
@@ -458,20 +458,20 @@ public final class TermuxInstaller {
         "}";
 
     /**
-     * Shared body of the termdeb-syscheck diagnostics command. Installed in both the
+     * Shared body of the termub-syscheck diagnostics command. Installed in both the
      * host ($PREFIX/bin) and the guest (/usr/local/bin) with the appropriate shebang.
-     * Context-aware: when run inside the Debian guest it reports guest state; when run
+     * Context-aware: when run inside the Ubuntu guest it reports guest state; when run
      * on the host it reports the device capabilities that decide whether systemd can
-     * run as PID 1 (native mode) or whether TermDeb must fall back to proot mode.
+     * run as PID 1 (native mode) or whether TermUB must fall back to proot mode.
      */
-    private static final String TERMDEB_SYSCHECK_BODY =
-        "# termdeb-syscheck - TermDeb runtime & systemd capability diagnostics\n" +
-        "# Copyright (c) TermDeb Contributors - MIT License\n\n" +
-        "# ---- Inside the Debian guest? ----\n" +
+    private static final String TERMUB_SYSCHECK_BODY =
+        "# termub-syscheck - TermUB runtime & systemd capability diagnostics\n" +
+        "# Copyright (c) TermUB Contributors - MIT License\n\n" +
+        "# ---- Inside the Ubuntu guest? ----\n" +
         "if [ -f /etc/os-release ] && [ \"$(id -u 2>/dev/null)\" = \"0\" ] && [ -x /usr/bin/apt-get ]; then\n" +
-        "  echo \"=== TermDeb Guest Diagnostics ===\"\n" +
+        "  echo \"=== TermUB Guest Diagnostics ===\"\n" +
         "  . /etc/os-release 2>/dev/null\n" +
-        "  echo \"Debian:            ${PRETTY_NAME:-unknown}\"\n" +
+        "  echo \"Ubuntu:            ${PRETTY_NAME:-unknown}\"\n" +
         "  echo \"Kernel (host):     $(uname -r) $(uname -m)\"\n" +
         "  echo \"PID 1:             $(cat /proc/1/comm 2>/dev/null || echo unknown)\"\n" +
         "  echo \"systemd binary:    $(test -x /usr/lib/systemd/systemd && echo present || echo 'missing (provisioning pending)')\"\n" +
@@ -482,23 +482,23 @@ public final class TermuxInstaller {
         "  echo \"/proc:              $(mountpoint -q /proc 2>/dev/null && echo mounted || echo 'not mounted')\"\n" +
         "  echo \"/sys/fs/cgroup:     $(test -d /sys/fs/cgroup && echo present || echo missing)\"\n" +
         "  echo \"Box64:             $(/usr/local/bin/box64 --version 2>&1 | head -1 || echo 'not runnable')\"\n" +
-        "  echo \"Box64 layer:       $(test -x /usr/local/libexec/termdeb-x86_64-launcher && test -x /usr/local/bin/termdeb-wrap64 && echo 'on-disk wrapping (termdeb-wrap64)' || echo 'NOT INSTALLED')\"\n" +
-        "  echo \"Wrap watcher:      $(test -x /usr/local/libexec/termdeb-wrapd && (pgrep -f termdeb-wrapd >/dev/null 2>&1 && echo 'running (termdeb-wrapd, inotify)' || echo 'installed (not running)') || echo MISSING)\"\n" +
-        "  echo \"Wrapped x86_64:    $(find /root /opt /usr/local -name '.termdeb-x86_64' -type d 2>/dev/null | wc -l) dir(s) (launcher replaces each x86_64 binary)\"\n" +
+        "  echo \"Box64 layer:       $(test -x /usr/local/libexec/termub-x86_64-launcher && test -x /usr/local/bin/termub-wrap64 && echo 'on-disk wrapping (termub-wrap64)' || echo 'NOT INSTALLED')\"\n" +
+        "  echo \"Wrap watcher:      $(test -x /usr/local/libexec/termub-wrapd && (pgrep -f termub-wrapd >/dev/null 2>&1 && echo 'running (termub-wrapd, inotify)' || echo 'installed (not running)') || echo MISSING)\"\n" +
+        "  echo \"Wrapped x86_64:    $(find /root /opt /usr/local -name '.termub-x86_64' -type d 2>/dev/null | wc -l) dir(s) (launcher replaces each x86_64 binary)\"\n" +
         "  echo \"LD_PRELOAD:        ${LD_PRELOAD:-none (clean - no global interposer)}\"\n" +
         "  echo \"x86_64 glibc libs: $(test -f /usr/lib/x86_64-linux-gnu/libc.so.6 && echo present || echo MISSING)\"\n" +
-        "  echo \"DNS:               $(getent hosts deb.debian.org >/dev/null 2>&1 && echo working || echo FAILING)\"\n" +
+        "  echo \"DNS:               $(getent hosts ports.ubuntu.com >/dev/null 2>&1 && echo working || echo FAILING)\"\n" +
         "  echo \"apt:               $(test -x /usr/bin/apt-get && echo present || echo missing)\"\n" +
         "  exit 0\n" +
         "fi\n\n" +
         "# ---- Host context ----\n" +
-        TERMDEB_PATHS + "\n" +
-        TERMDEB_HAS_ROOT_FN + "\n\n" +
-        "echo \"=== TermDeb Runtime Diagnostics ===\"\n" +
+        TERMUB_PATHS + "\n" +
+        TERMUB_HAS_ROOT_FN + "\n\n" +
+        "echo \"=== TermUB Runtime Diagnostics ===\"\n" +
         "echo \"User:              uid=$(id -u) ($(id -un 2>/dev/null || echo '?'))\"\n" +
         "if [ \"$(id -u)\" = \"0\" ]; then\n" +
         "  ROOT_LINE=\"yes (process is root)\"\n" +
-        "elif termdeb_has_root; then\n" +
+        "elif termub_has_root; then\n" +
         "  ROOT_LINE=\"yes (su/magisk available)\"\n" +
         "else\n" +
         "  ROOT_LINE=\"no (no root on this device - systemd unavailable)\"\n" +
@@ -509,43 +509,43 @@ public final class TermuxInstaller {
         "echo \"Cgroup v2:         $(test -f /sys/fs/cgroup/cgroup.controllers && echo present || echo absent)\"\n" +
         "echo \"PID namespaces:    $(unshare --pid --fork true 2>/dev/null && echo available || echo 'NOT available (Android blocks unshare)')\"\n" +
         "echo \"Mount capability:  $(test -w /proc/sys && echo 'writable /proc/sys' || echo 'not writable (no mount capability)')\"\n" +
-        "echo \"Debian rootfs:     $(test -f ${TERMDEB_UROOT}/etc/os-release && echo present || echo MISSING)\"\n" +
-        "echo \"Merged /usr:       $(test -L ${TERMDEB_UROOT}/bin && test -L ${TERMDEB_UROOT}/lib64 && echo ok || echo 'incomplete')\"\n" +
-        "echo \"Guest DNS:         $(test -s ${TERMDEB_UROOT}/etc/resolv.conf && echo configured || echo EMPTY)\"\n" +
-        "echo \"systemd (guest):   $(test -x ${TERMDEB_UROOT}/usr/lib/systemd/systemd && echo installed || echo 'not yet (provision on next Debian start)')\"\n" +
-        "echo \"Box64 (host):      $(test -x ${TERMDEB_PREFIX}/bin/box64 && echo present || echo MISSING)\"\n" +
-        "echo \"Wrap watcher:      $(test -x ${TERMDEB_PREFIX}/bin/termdeb-wrapd && (pgrep -f termdeb-wrapd >/dev/null 2>&1 && echo 'running (termdeb-wrapd, inotify)' || echo 'installed (not running)') || echo MISSING)\"\n" +
-        "echo \"proot:             $(test -x ${TERMDEB_PREFIX}/bin/proot && echo present || echo MISSING)\"\n" +
+        "echo \"Ubuntu rootfs:     $(test -f ${TERMUB_UROOT}/etc/os-release && echo present || echo MISSING)\"\n" +
+        "echo \"Merged /usr:       $(test -L ${TERMUB_UROOT}/bin && test -L ${TERMUB_UROOT}/lib64 && echo ok || echo 'incomplete')\"\n" +
+        "echo \"Guest DNS:         $(test -s ${TERMUB_UROOT}/etc/resolv.conf && echo configured || echo EMPTY)\"\n" +
+        "echo \"systemd (guest):   $(test -x ${TERMUB_UROOT}/usr/lib/systemd/systemd && echo installed || echo 'not yet (provision on next Ubuntu start)')\"\n" +
+        "echo \"Box64 (host):      $(test -x ${TERMUB_PREFIX}/bin/box64 && echo present || echo MISSING)\"\n" +
+        "echo \"Wrap watcher:      $(test -x ${TERMUB_PREFIX}/bin/termub-wrapd && (pgrep -f termub-wrapd >/dev/null 2>&1 && echo 'running (termub-wrapd, inotify)' || echo 'installed (not running)') || echo MISSING)\"\n" +
+        "echo \"proot:             $(test -x ${TERMUB_PREFIX}/bin/proot && echo present || echo MISSING)\"\n" +
         "echo \"\"\n" +
-        "if termdeb_has_root; then\n" +
+        "if termub_has_root; then\n" +
         "  if test -f /sys/fs/cgroup/cgroup.controllers && unshare --pid --fork true 2>/dev/null; then\n" +
-        "    echo \"SYSTEMD: AVAILABLE - TermDeb starts Debian with systemd as PID 1 (native mode).\"\n" +
+        "    echo \"SYSTEMD: AVAILABLE - TermUB starts Ubuntu with systemd as PID 1 (native mode).\"\n" +
         "  else\n" +
         "    echo \"SYSTEMD: NOT AVAILABLE - root exists but the kernel blocks PID namespaces or cgroups.\"\n" +
-        "    echo \"  TermDeb uses proot mode instead. Unlock/root your device for systemd.\"\n" +
+        "    echo \"  TermUB uses proot mode instead. Unlock/root your device for systemd.\"\n" +
         "  fi\n" +
         "else\n" +
         "  echo \"SYSTEMD: NOT AVAILABLE - no root on this device; Android keeps apps unprivileged.\"\n" +
-        "  echo \"  TermDeb uses proot mode (full Debian userspace, no systemd).\"\n" +
-        "  echo \"  To get systemd: root the device (Magisk/KernelSU) and grant TermDeb root.\"\n" +
+        "  echo \"  TermUB uses proot mode (full Ubuntu userspace, no systemd).\"\n" +
+        "  echo \"  To get systemd: root the device (Magisk/KernelSU) and grant TermUB root.\"\n" +
         "fi\n" +
         "exit 0\n";
 
     /**
-     * Shared body of the termdeb-provision command. Installed in both the host
+     * Shared body of the termub-provision command. Installed in both the host
      * ($PREFIX/bin) and the guest (/usr/local/bin) with the appropriate shebang.
-     * Context-aware: when run inside the Debian guest it runs apt to install systemd,
+     * Context-aware: when run inside the Ubuntu guest it runs apt to install systemd,
      * dbus, ca-certificates and locales (a complete userspace); when run on the host it
      * launches the guest copy through proot. Idempotent and resumable: the marker
-     * /etc/termdeb-provisioned is written only on success, so an interrupted or offline
+     * /etc/termub-provisioned is written only on success, so an interrupted or offline
      * provisioning retries on the next session start.
      */
-    private static final String TERMDEB_PROVISION_BODY =
-        "# termdeb-provision - Provision the Debian userspace (systemd, dbus, ...)\n" +
-        "# Copyright (c) TermDeb Contributors - MIT License\n\n" +
-        "# ---- Inside the Debian guest? ----\n" +
+    private static final String TERMUB_PROVISION_BODY =
+        "# termub-provision - Provision the Ubuntu userspace (systemd, dbus, ...)\n" +
+        "# Copyright (c) TermUB Contributors - MIT License\n\n" +
+        "# ---- Inside the Ubuntu guest? ----\n" +
         "if [ -f /etc/os-release ] && [ \"$(id -u 2>/dev/null)\" = \"0\" ] && [ -x /usr/bin/apt-get ]; then\n" +
-        "  [ -f /etc/termdeb-provisioned ] && { echo \"TermDeb: Debian userspace already provisioned.\"; exit 0; }\n" +
+        "  [ -f /etc/termub-provisioned ] && { echo \"TermUB: Ubuntu userspace already provisioned.\"; exit 0; }\n" +
         "\n" +
         "  # Check if packages are already present (pre-provisioned rootfs bundled in APK).\n" +
         "  # When the rootfs ships with systemd/dbus/ca-certificates/locales pre-installed,\n" +
@@ -559,37 +559,37 @@ public final class TermuxInstaller {
         "      fi\n" +
         "      timeout 120 locale-gen >/dev/null 2>&1 || true\n" +
         "    fi\n" +
-        "    touch /etc/termdeb-provisioned\n" +
-        "    echo \"TermDeb: Debian userspace already provisioned (packages bundled in rootfs).\"\n" +
+        "    touch /etc/termub-provisioned\n" +
+        "    echo \"TermUB: Ubuntu userspace already provisioned (packages bundled in rootfs).\"\n" +
         "    exit 0\n" +
         "  fi\n" +
         "\n" +
         "  # Packages not present - fall back to apt-get (online provisioning).\n" +
-        "  # Debian trixie ships deb822 debian.sources; disable a duplicate legacy\n" +
+        "  # Ubuntu 26.04 LTS ships deb822 ubuntu.sources; disable a duplicate legacy\n" +
         "  # sources.list while preserving it for diagnostics.\n" +
-        "  if [ -s /etc/apt/sources.list.d/debian.sources ] && [ -f /etc/apt/sources.list ]; then\n" +
-        "    mv /etc/apt/sources.list /etc/apt/sources.list.termdeb-disabled\n" +
+        "  if [ -s /etc/apt/sources.list.d/ubuntu.sources ] && [ -f /etc/apt/sources.list ]; then\n" +
+        "    mv /etc/apt/sources.list /etc/apt/sources.list.termub-disabled\n" +
         "  fi\n" +
         "  mkdir -p /var/lib/apt/lists/partial /var/cache/apt/archives/partial /usr/share/man/man1\n" +
         "  export DEBIAN_FRONTEND=noninteractive\n" +
         "  export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n" +
-        "  echo \"TermDeb: running apt-get update...\"\n" +
+        "  echo \"TermUB: running apt-get update...\"\n" +
         "  timeout 180 apt-get update -qq 2>&1 | tail -2\n" +
         "  rc=${PIPESTATUS[0]:-$?}\n" +
         "  if [ \"$rc\" != \"0\" ]; then\n" +
-        "    echo \"TermDeb: apt-get update failed (offline?). Provisioning will retry on the next start.\"\n" +
+        "    echo \"TermUB: apt-get update failed (offline?). Provisioning will retry on the next start.\"\n" +
         "    exit 1\n" +
         "  fi\n" +
-        "  echo \"TermDeb: installing systemd, dbus, ca-certificates, locales...\"\n" +
+        "  echo \"TermUB: installing systemd, dbus, ca-certificates, locales...\"\n" +
         "  timeout 600 apt-get install -y --no-install-recommends systemd dbus ca-certificates locales 2>&1 | tail -3\n" +
         "  rc=${PIPESTATUS[0]:-$?}\n" +
         "  # dpkg maintainer scripts (systemd postinst) may warn under proot; what matters\n" +
         "  # is that the systemd binary landed in the guest.\n" +
         "  if [ \"$rc\" != \"0\" ] && [ ! -x /usr/lib/systemd/systemd ]; then\n" +
-        "    echo \"TermDeb: package installation failed; provisioning will retry on the next start.\"\n" +
+        "    echo \"TermUB: package installation failed; provisioning will retry on the next start.\"\n" +
         "    exit 1\n" +
         "  fi\n" +
-        "  # Ensure an en_US.UTF-8 locale exists (Debian trixie ships a minimal\n" +
+        "  # Ensure an en_US.UTF-8 locale exists (Ubuntu 26.04 LTS ships a minimal\n" +
         "  # locale-archive; regenerate only if needed). locale-gen can be very slow\n" +
         "  # under proot, so it is time-boxed - a timeout here must not block the\n" +
         "  # session or the marker.\n" +
@@ -599,55 +599,55 @@ public final class TermuxInstaller {
         "    fi\n" +
         "    timeout 120 locale-gen >/dev/null 2>&1 || true\n" +
         "  fi\n" +
-        "  touch /etc/termdeb-provisioned\n" +
-        "  echo \"TermDeb: Debian userspace provisioned - systemd is now installed in the guest.\"\n" +
-        "  # The transparent Box64 layer is refreshed on the HOST by termdeb-debian at\n" +
+        "  touch /etc/termub-provisioned\n" +
+        "  echo \"TermUB: Ubuntu userspace provisioned - systemd is now installed in the guest.\"\n" +
+        "  # The transparent Box64 layer is refreshed on the HOST by termub-ubuntu at\n" +
         "  # every session start (no proot overhead), so nothing to do here.\n" +
         "  exit 0\n" +
         "fi\n\n" +
         "# ---- Host context: launch the guest copy through proot ----\n" +
-        TERMDEB_PATHS + "\n" +
-        "[ -d \"${TERMDEB_UROOT}\" ] || { echo \"TermDeb: Debian rootfs missing.\"; exit 1; }\n" +
-        "[ -x \"${PROOT}\" ] || { echo \"TermDeb: proot binary not found at ${PROOT} - cannot provision Debian.\"; exit 1; }\n\n" +
-        "mkdir -p \"${TERMDEB_HOME}/storage\" \"${TERMDEB_PREFIX}/tmp\" \"${TERMDEB_PREFIX}/tmp/shm\"\n" +
-        "export PROOT_TMP_DIR=\"${TERMDEB_PREFIX}/tmp\"\n" +
+        TERMUB_PATHS + "\n" +
+        "[ -d \"${TERMUB_UROOT}\" ] || { echo \"TermUB: Ubuntu rootfs missing.\"; exit 1; }\n" +
+        "[ -x \"${PROOT}\" ] || { echo \"TermUB: proot binary not found at ${PROOT} - cannot provision Ubuntu.\"; exit 1; }\n\n" +
+        "mkdir -p \"${TERMUB_HOME}/storage\" \"${TERMUB_PREFIX}/tmp\" \"${TERMUB_PREFIX}/tmp/shm\"\n" +
+        "export PROOT_TMP_DIR=\"${TERMUB_PREFIX}/tmp\"\n" +
         "\"${PROOT}\" \\\n" +
         "  --link2symlink --kill-on-exit --root-id --cwd=/root \\\n" +
         "  -b /dev -b /proc -b /sys \\\n" +
-        "  -b \"${TERMDEB_HOME}:/root\" \\\n" +
-        "  -b \"${TERMDEB_HOME}/storage:/mnt/storage\" \\\n" +
+        "  -b \"${TERMUB_HOME}:/root\" \\\n" +
+        "  -b \"${TERMUB_HOME}/storage:/mnt/storage\" \\\n" +
         "  -b \"/storage/emulated/0:/sdcard\" \\\n" +
-        "  -b \"${TERMDEB_PREFIX}/tmp:/tmp\" \\\n" +
-        "  -b \"${TERMDEB_PREFIX}/tmp/shm:/dev/shm\" \\\n" +
+        "  -b \"${TERMUB_PREFIX}/tmp:/tmp\" \\\n" +
+        "  -b \"${TERMUB_PREFIX}/tmp/shm:/dev/shm\" \\\n" +
         "  -b \"${BOX64}:/usr/local/bin/box64\" \\\n" +
-        "  -b \"${TERMDEB_PREFIX}/etc/resolv.conf:/etc/resolv.conf\" \\\n" +
-        "  -r \"${TERMDEB_UROOT}\" \\\n" +
+        "  -b \"${TERMUB_PREFIX}/etc/resolv.conf:/etc/resolv.conf\" \\\n" +
+        "  -r \"${TERMUB_UROOT}\" \\\n" +
         "  /usr/bin/env -i HOME=/root USER=root TERM=\"${TERM:-xterm-256color}\" \\\n" +
         "  LANG=en_US.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \\\n" +
-        "  /usr/local/bin/termdeb-provision\n" +
+        "  /usr/local/bin/termub-provision\n" +
         "exit $?\n";
 
     /**
-     * Shared body of the termdeb-wrap64 command - TermDeb's transparent Box64
+     * Shared body of the termub-wrap64 command - TermUB's transparent Box64
      * execution layer. Installed in both the host ($PREFIX/bin) and the guest
      * (/usr/local/bin) with the appropriate shebang.
      *
      * Every x86_64 ELF executable is replaced on disk by an ARM64 launcher (the
-     * original moves to <dir>/.termdeb-x86_64/). Because the file is now an ARM64
+     * original moves to <dir>/.termub-x86_64/). Because the file is now an ARM64
      * binary, ALL exec mechanisms work - execve, execvp, posix_spawn, JDK 17's
      * jspawnhelper, direct kernel exec - with no LD_PRELOAD and no interposer, and
      * native ARM64 binaries are never touched. New x86_64 tools (e.g. an Android
      * SDK aapt2) then "just work", including as subprocesses of native ARM64
      * parents like Gradle's JVM.
      */
-    private static final String TERMDEB_WRAP64_BODY =
-        "# termdeb-wrap64 - TermDeb transparent Box64 execution layer\n" +
+    private static final String TERMUB_WRAP64_BODY =
+        "# termub-wrap64 - TermUB transparent Box64 execution layer\n" +
         "#\n" +
         "# Scans directories for x86_64 (Intel/AMD) ELF *executables* and replaces\n" +
         "# each with an ARM64 launcher that routes execution through box64\n" +
         "# automatically:\n" +
         "#\n" +
-        "#   aapt2  ->  (launcher, ARM64)   +   .termdeb-x86_64/aapt2  (real x86_64)\n" +
+        "#   aapt2  ->  (launcher, ARM64)   +   .termub-x86_64/aapt2  (real x86_64)\n" +
         "#\n" +
         "# Because the file on disk is now an ARM64 binary, EVERY exec mechanism works\n" +
         "# - execve, execvp, posix_spawn, JDK 17's jspawnhelper, direct kernel exec -\n" +
@@ -662,29 +662,29 @@ public final class TermuxInstaller {
         "# ANY directory under $HOME containing a build-tools/ folder, any\n" +
         "# local.properties sdk.dir found under $HOME (guest /root paths are\n" +
         "# translated), and common locations on /sdcard (host /storage/emulated/0).\n" +
-        "# `termdeb-wrap64 --print-sdk-roots` prints the discovered roots one per\n" +
-        "# line so the caller can hand them to termdeb-wrapd for real-time watching.\n" +
+        "# `termub-wrap64 --print-sdk-roots` prints the discovered roots one per\n" +
+        "# line so the caller can hand them to termub-wrapd for real-time watching.\n" +
         "#\n" +
-        "# The heavy lifting is done by the compiled termdeb-scan64 (raw syscalls, no\n" +
+        "# The heavy lifting is done by the compiled termub-scan64 (raw syscalls, no\n" +
         "# per-file process spawning), so scans stay fast even inside proot. Its\n" +
         "# freshness state lives in a sidecar file in the app's own data dir - the\n" +
         "# layer never writes anything into user/project directories (an earlier\n" +
         "# stamp-file design broke `aapt2 link`, which consumes whole directories).\n" +
         "#\n" +
-        "# Usage: termdeb-wrap64 [dir...]\n" +
+        "# Usage: termub-wrap64 [dir...]\n" +
         "#   With no arguments, scans the PATH directories plus /usr/local, /opt,\n" +
         "#   $HOME (recursively), the Gradle/Android caches and the discovered SDK\n" +
         "#   roots. Explicit dir arguments replace the defaults.\n" +
-        "#   termdeb-wrap64 --print-sdk-roots   Prints discovered SDK roots (1/line).\n" +
+        "#   termub-wrap64 --print-sdk-roots   Prints discovered SDK roots (1/line).\n" +
         "#\n" +
-        "# Copyright (c) TermDeb Contributors - MIT License\n" +
+        "# Copyright (c) TermUB Contributors - MIT License\n" +
         "\n" +
-        "# ---- Context: inside the Debian guest or on the host? ----\n" +
+        "# ---- Context: inside the Ubuntu guest or on the host? ----\n" +
         "if [ -f /etc/os-release ] && [ \"$(id -u 2>/dev/null)\" = \"0\" ]; then\n" +
-        "    # Inside the Debian guest.\n" +
-        "    LAUNCHER=/usr/local/libexec/termdeb-x86_64-launcher\n" +
-        "    SCANNER=/usr/local/libexec/termdeb-scan64\n" +
-        "    STATE=/var/lib/termdeb/scan-state\n" +
+        "    # Inside the Ubuntu guest.\n" +
+        "    LAUNCHER=/usr/local/libexec/termub-x86_64-launcher\n" +
+        "    SCANNER=/usr/local/libexec/termub-scan64\n" +
+        "    STATE=/var/lib/termub/scan-state\n" +
         "    HOME_D=\"${HOME:-/root}\"\n" +
         "    SDCARD_ROOT=/sdcard\n" +
         "    DEFAULT_ROOTS=()\n" +
@@ -693,17 +693,17 @@ public final class TermuxInstaller {
         "    DEFAULT_ROOTS+=(\"$HOME_D\")\n" +
         "else\n" +
         "    # On the host: operate directly on the app data dir (no proot needed).\n" +
-        "    TERMDEB_PREFIX=\"${PREFIX:-/data/data/com.qali.termdeb/files/usr}\"\n" +
-        "    TERMDEB_APP_DIR=\"${TERMDEB_PREFIX%/files/usr}\"\n" +
-        "    TERMDEB_HOME=\"${TERMDEB_APP_DIR}/files/home\"\n" +
-        "    TERMDEB_UROOT=\"${TERMDEB_APP_DIR}/files/debian-root\"\n" +
-        "    LAUNCHER=\"${TERMDEB_UROOT}/usr/local/libexec/termdeb-x86_64-launcher\"\n" +
-        "    SCANNER=\"${TERMDEB_UROOT}/usr/local/libexec/termdeb-scan64\"\n" +
-        "    STATE=\"${TERMDEB_APP_DIR}/files/termdeb-scan-state\"\n" +
-        "    HOME_D=\"${TERMDEB_HOME}\"\n" +
+        "    TERMUB_PREFIX=\"${PREFIX:-/data/data/com.qali.termub/files/usr}\"\n" +
+        "    TERMUB_APP_DIR=\"${TERMUB_PREFIX%/files/usr}\"\n" +
+        "    TERMUB_HOME=\"${TERMUB_APP_DIR}/files/home\"\n" +
+        "    TERMUB_UROOT=\"${TERMUB_APP_DIR}/files/ubuntu-root\"\n" +
+        "    LAUNCHER=\"${TERMUB_UROOT}/usr/local/libexec/termub-x86_64-launcher\"\n" +
+        "    SCANNER=\"${TERMUB_UROOT}/usr/local/libexec/termub-scan64\"\n" +
+        "    STATE=\"${TERMUB_APP_DIR}/files/termub-scan-state\"\n" +
+        "    HOME_D=\"${TERMUB_HOME}\"\n" +
         "    SDCARD_ROOT=/storage/emulated/0\n" +
-        "    DEFAULT_ROOTS=(\"${TERMDEB_UROOT}/usr/local\" \"${TERMDEB_UROOT}/usr/bin\"\n" +
-        "                   \"${TERMDEB_UROOT}/usr/sbin\" \"${TERMDEB_UROOT}/opt\" \"${TERMDEB_HOME}\")\n" +
+        "    DEFAULT_ROOTS=(\"${TERMUB_UROOT}/usr/local\" \"${TERMUB_UROOT}/usr/bin\"\n" +
+        "                   \"${TERMUB_UROOT}/usr/sbin\" \"${TERMUB_UROOT}/opt\" \"${TERMUB_HOME}\")\n" +
         "fi\n" +
         "\n" +
         "# Hidden binary caches that hold x86_64 toolchain binaries: the Android Gradle\n" +
@@ -766,7 +766,7 @@ public final class TermuxInstaller {
         "    #    costly, so only look in likely places and project markers).\n" +
         "    if [ -d \"$SDCARD_ROOT\" ] && [ -r \"$SDCARD_ROOT\" ]; then\n" +
         "        local p\n" +
-        "        for p in android-sdk Android/Sdk sdk tools termdeb-sdk Termux Android/Sdk/platform-tools; do\n" +
+        "        for p in android-sdk Android/Sdk sdk tools termub-sdk Termux Android/Sdk/platform-tools; do\n" +
         "            sdk_add_dir \"$SDCARD_ROOT/$p\"\n" +
         "        done\n" +
         "        while IFS= read -r lp; do\n" +
@@ -786,11 +786,11 @@ public final class TermuxInstaller {
         "\n" +
         "main() {\n" +
         "    if [ ! -x \"$LAUNCHER\" ]; then\n" +
-        "        echo \"termdeb-wrap64: launcher missing at $LAUNCHER - reinstall TermDeb\" >&2\n" +
+        "        echo \"termub-wrap64: launcher missing at $LAUNCHER - reinstall TermUB\" >&2\n" +
         "        return 1\n" +
         "    fi\n" +
         "    if [ ! -x \"$SCANNER\" ]; then\n" +
-        "        echo \"termdeb-wrap64: scanner missing at $SCANNER - reinstall TermDeb\" >&2\n" +
+        "        echo \"termub-wrap64: scanner missing at $SCANNER - reinstall TermUB\" >&2\n" +
         "        return 1\n" +
         "    fi\n" +
         "    discover_sdk_roots\n" +
@@ -824,11 +824,11 @@ public final class TermuxInstaller {
         "\n";
 
     /**
-     * Check if TermDeb offline runtime assets are bundled in the APK.
+     * Check if TermUB offline runtime assets are bundled in the APK.
      */
-    public static boolean hasTermDebAssets(Context context) {
+    public static boolean hasTermUBAssets(Context context) {
         try {
-            String[] assets = context.getAssets().list(TERMDEB_ASSETS_DIR);
+            String[] assets = context.getAssets().list(TERMUB_ASSETS_DIR);
             return assets != null && assets.length > 0;
         } catch (Exception e) {
             return false;
@@ -842,7 +842,7 @@ public final class TermuxInstaller {
      */
     public static boolean hasDesktopAssets(Context context) {
         try {
-            String[] assets = context.getAssets().list(TERMDEB_DESKTOP_ASSETS_DIR);
+            String[] assets = context.getAssets().list(TERMUB_DESKTOP_ASSETS_DIR);
             return assets != null && assets.length > 0;
         } catch (Exception e) {
             return false;
@@ -853,7 +853,7 @@ public final class TermuxInstaller {
      * Install the Lomiri desktop overlay from the APK assets.
      *
      * <p>The heavy packages (Lomiri, Mir and dependencies) are already installed
-     * inside the bundled Debian trixie rootfs at build time; this only places the
+     * inside the bundled Ubuntu 26.04 LTS rootfs at build time; this only places the
      * small runtime overlay: the host entry point in {@code $PREFIX/bin}, the guest
      * session script and the Mir frame/input bridge in the guest's
      * {@code /usr/local/bin}, plus the Mir desktop configuration.
@@ -865,12 +865,12 @@ public final class TermuxInstaller {
                 Context context = activity.getApplicationContext();
                 File filesDir = context.getFilesDir();
                 try {
-                    Logger.logInfo(LOG_TAG, "Installing TermDeb Lomiri desktop overlay...");
+                    Logger.logInfo(LOG_TAG, "Installing TermUB Lomiri desktop overlay...");
 
                     File hostBinDir = new File(filesDir, "usr/bin");
                     hostBinDir.mkdirs();
-                    File hostEntry = new File(hostBinDir, "termdeb-desktop");
-                    extractAsset(context, TERMDEB_DESKTOP_ASSETS_DIR + "/host/termdeb-desktop", hostEntry);
+                    File hostEntry = new File(hostBinDir, "termub-desktop");
+                    extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR + "/host/termub-desktop", hostEntry);
                     setExecutable(hostEntry);
 
                     // Everything below the host entry point is optional in the sense that a
@@ -880,13 +880,13 @@ public final class TermuxInstaller {
                     // missing one degrades to a warning. Failing the whole overlay for one absent
                     // asset used to abort the installation before the marker was written, and the
                     // desktop then came up with no session at all.
-                    File debianRoot = new File(filesDir, "debian-root");
-                    if (debianRoot.isDirectory()) {
-                        File guestBinDir = new File(debianRoot, "usr/local/bin");
+                    File ubuntuRoot = new File(filesDir, "ubuntu-root");
+                    if (ubuntuRoot.isDirectory()) {
+                        File guestBinDir = new File(ubuntuRoot, "usr/local/bin");
                         guestBinDir.mkdirs();
                         try {
-                            File session = new File(guestBinDir, "termdeb-desktop-session");
-                            extractAsset(context, TERMDEB_DESKTOP_ASSETS_DIR + "/guest/termdeb-desktop-session", session);
+                            File session = new File(guestBinDir, "termub-desktop-session");
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR + "/guest/termub-desktop-session", session);
                             setExecutable(session);
                         } catch (Exception e) {
                             Logger.logWarn(LOG_TAG, "No bundled guest session script (the rootfs' own copy is used): "
@@ -897,25 +897,25 @@ public final class TermuxInstaller {
                         // at build time (provision-desktop.sh). Extract a bundled copy only
                         // when the desktop build also ships one; absence is not fatal.
                         try {
-                            File bridge = new File(guestBinDir, "termdeb-mir-bridge");
-                            extractAsset(context, TERMDEB_DESKTOP_ASSETS_DIR + "/guest/termdeb-mir-bridge", bridge);
+                            File bridge = new File(guestBinDir, "termub-mir-bridge");
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR + "/guest/termub-mir-bridge", bridge);
                             setExecutable(bridge);
                         } catch (Exception e) {
                             Logger.logWarn(LOG_TAG, "No bundled Mir bridge (the rootfs' own copy is used): " + e.getMessage());
                         }
 
                         try {
-                            ensureDir(new File(debianRoot, "etc/termdeb"), 0755);
-                            extractAssetDirectory(context, TERMDEB_DESKTOP_ASSETS_DIR + "/guest/etc",
-                                new File(debianRoot, "etc/termdeb"));
+                            ensureDir(new File(ubuntuRoot, "etc/termub"), 0755);
+                            extractAssetDirectory(context, TERMUB_DESKTOP_ASSETS_DIR + "/guest/etc",
+                                new File(ubuntuRoot, "etc/termub"));
                         } catch (Exception e) {
                             Logger.logWarn(LOG_TAG, "No bundled guest etc overlay: " + e.getMessage());
                         }
                     } else {
-                        Logger.logWarn(LOG_TAG, "Debian rootfs not present; desktop overlay partially installed");
+                        Logger.logWarn(LOG_TAG, "Ubuntu rootfs not present; desktop overlay partially installed");
                     }
 
-                    java.io.FileOutputStream marker = new java.io.FileOutputStream(new File(filesDir, "termdeb-desktop.installed"));
+                    java.io.FileOutputStream marker = new java.io.FileOutputStream(new File(filesDir, "termub-desktop.installed"));
                     marker.write(getDesktopVersion(context).getBytes());
                     marker.close();
 
@@ -931,17 +931,17 @@ public final class TermuxInstaller {
 
     /**
      * True when the installed guest rootfs carries the Lomiri desktop payload
-     * ({@code /etc/termdeb-desktop-provisioned}, written by provision-desktop.sh at
+     * ({@code /etc/termub-desktop-provisioned}, written by provision-desktop.sh at
      * build time, or the Mir/Lomiri binaries it installs).
      *
      * <p>A rootfs unpacked from an APK built before the desktop payload was bundled in
      * the rootfs lacks all of these, and the guest session aborts with
      * "no Mir server binary found".
      */
-    public static boolean isDesktopProvisioned(File debianRoot) {
-        if (debianRoot == null || !debianRoot.isDirectory()) return false;
-        if (new File(debianRoot, "etc/termdeb-desktop-provisioned").isFile()) return true;
-        File guestBin = new File(debianRoot, "usr/bin");
+    public static boolean isDesktopProvisioned(File ubuntuRoot) {
+        if (ubuntuRoot == null || !ubuntuRoot.isDirectory()) return false;
+        if (new File(ubuntuRoot, "etc/termub-desktop-provisioned").isFile()) return true;
+        File guestBin = new File(ubuntuRoot, "usr/bin");
         for (String guestBinary : new String[]{"lomiri", "lomiri-system-compositor", "mir_demo_server", "miral-shell"}) {
             if (new File(guestBin, guestBinary).exists()) return true;
         }
@@ -950,8 +950,8 @@ public final class TermuxInstaller {
 
     /**
      * True when the host-side Lomiri desktop overlay has been installed from the APK
-     * assets. The overlay lives in {@code $PREFIX/bin/termdeb-desktop} (the host entry
-     * point that enters Debian via proot and starts the guest session).
+     * assets. The overlay lives in {@code $PREFIX/bin/termub-desktop} (the host entry
+     * point that enters Ubuntu via proot and starts the guest session).
      *
      * <p>Unlike {@link #isDesktopProvisioned} (which checks the guest rootfs), this
      * checks the host files directory. After an APK upgrade that preserved {@code files/},
@@ -963,7 +963,7 @@ public final class TermuxInstaller {
     public static boolean isDesktopHostOverlayInstalled(Context context) {
         if (context == null) return false;
         File hostBinDir = new File(context.getFilesDir(), "usr/bin");
-        return new File(hostBinDir, "termdeb-desktop").isFile();
+        return new File(hostBinDir, "termub-desktop").isFile();
     }
 
     /**
@@ -980,7 +980,7 @@ public final class TermuxInstaller {
         if (context == null || !isDesktopHostOverlayInstalled(context)) return false;
         String bundled = getDesktopVersion(context);
         if (bundled == null || bundled.isEmpty() || "unknown".equals(bundled)) return true;
-        File marker = new File(context.getFilesDir(), "termdeb-desktop.installed");
+        File marker = new File(context.getFilesDir(), "termub-desktop.installed");
         try (java.io.FileInputStream in = new java.io.FileInputStream(marker)) {
             byte[] data = new byte[(int) marker.length()];
             int read = in.read(data);
@@ -994,10 +994,10 @@ public final class TermuxInstaller {
     }
 
     /**
-     * Remove the installed Debian runtime and reinstall it from the APK assets.
+     * Remove the installed Ubuntu runtime and reinstall it from the APK assets.
      *
-     * <p>{@link #installTermDebRuntime} only extracts the bundled rootfs when
-     * {@code debian-root} does not exist yet, so a rootfs unpacked from an APK that
+     * <p>{@link #installTermUBRuntime} only extracts the bundled rootfs when
+     * {@code ubuntu-root} does not exist yet, so a rootfs unpacked from an APK that
      * shipped a desktop APK without the Lomiri/Mir payload would survive every app
      * update. Dropping the rootfs here makes the next install unpack the bundled, fully
      * provisioned rootfs.
@@ -1006,30 +1006,30 @@ public final class TermuxInstaller {
      * rootfs and is preserved, so user files survive. Packages installed inside the guest
      * with apt are removed with the old rootfs.
      */
-    public static void reinstallTermDebRuntime(final Activity activity, final Runnable whenDone) {
+    public static void reinstallTermUBRuntime(final Activity activity, final Runnable whenDone) {
         new Thread() {
             @Override
             public void run() {
                 Context context = activity.getApplicationContext();
                 File filesDir = context.getFilesDir();
                 try {
-                    Logger.logInfo(LOG_TAG, "Reinstalling the TermDeb Debian runtime so the bundled desktop rootfs is unpacked...");
-                    File debianDir = new File(filesDir, "debian-root");
-                    if (debianDir.exists()) {
-                        FileUtils.deleteFile("termdeb desktop debian rootfs", debianDir.getAbsolutePath(), true);
+                    Logger.logInfo(LOG_TAG, "Reinstalling the TermUB Ubuntu runtime so the bundled desktop rootfs is unpacked...");
+                    File ubuntuDir = new File(filesDir, "ubuntu-root");
+                    if (ubuntuDir.exists()) {
+                        FileUtils.deleteFile("termub desktop ubuntu rootfs", ubuntuDir.getAbsolutePath(), true);
                     }
-                    File readyMarker = new File(filesDir, ".termdeb-runtime-ready");
+                    File readyMarker = new File(filesDir, ".termub-runtime-ready");
                     if (readyMarker.exists() && !readyMarker.delete()) {
                         Logger.logWarn(LOG_TAG, "Could not remove the runtime ready marker; reinstall still proceeds");
                     }
-                    File stagingDir = new File(filesDir, "debian-root.staging");
+                    File stagingDir = new File(filesDir, "ubuntu-root.staging");
                     if (stagingDir.exists()) {
-                        FileUtils.deleteFile("termdeb debian staging directory", stagingDir.getAbsolutePath(), true);
+                        FileUtils.deleteFile("termub ubuntu staging directory", stagingDir.getAbsolutePath(), true);
                     }
                 } catch (Exception e) {
-                    Logger.logError(LOG_TAG, "Could not remove the stale Debian runtime: " + e.getMessage());
+                    Logger.logError(LOG_TAG, "Could not remove the stale Ubuntu runtime: " + e.getMessage());
                 }
-                installTermDebRuntime(activity, whenDone);
+                installTermUBRuntime(activity, whenDone);
             }
         }.start();
     }
@@ -1037,7 +1037,7 @@ public final class TermuxInstaller {
     /** Read the bundled Lomiri desktop overlay version. */
     public static String getDesktopVersion(Context context) {
         try {
-            java.io.InputStream is = context.getAssets().open(TERMDEB_DESKTOP_VERSION_FILE);
+            java.io.InputStream is = context.getAssets().open(TERMUB_DESKTOP_VERSION_FILE);
             byte[] data = new byte[is.available()];
             is.read(data);
             is.close();
@@ -1055,17 +1055,17 @@ public final class TermuxInstaller {
     }
 
     /**
-     * Get the TermDeb environment version from bundled assets.
+     * Get the TermUB environment version from bundled assets.
      */
-    public static String getTermDebVersion(Context context) {
+    public static String getTermUBVersion(Context context) {
         try {
-            java.io.InputStream is = context.getAssets().open(TERMDEB_VERSION_FILE);
+            java.io.InputStream is = context.getAssets().open(TERMUB_VERSION_FILE);
             byte[] data = new byte[is.available()];
             is.read(data);
             is.close();
             String json = new String(data);
-            // Simple JSON parsing - extract termdeb_version value
-            int idx = json.indexOf("\"termdeb_version\"");
+            // Simple JSON parsing - extract termub_version value
+            int idx = json.indexOf("\"termub_version\"");
             if (idx > 0) {
                 int colonIdx = json.indexOf(":", idx);
                 int quoteStart = json.indexOf("\"", colonIdx + 1);
@@ -1073,75 +1073,75 @@ public final class TermuxInstaller {
                 return json.substring(quoteStart + 1, quoteEnd);
             }
         } catch (Exception e) {
-            Logger.logError(LOG_TAG, "Failed to read TermDeb version: " + e.getMessage());
+            Logger.logError(LOG_TAG, "Failed to read TermUB version: " + e.getMessage());
         }
         return "unknown";
     }
 
     /**
-     * Install TermDeb offline runtime components.
-     * This extracts Debian rootfs, proot-distro, Box64, and configuration
+     * Install TermUB offline runtime components.
+     * This extracts Ubuntu rootfs, proot-distro, Box64, and configuration
      * files from the APK assets to the app's data directory.
      *
      * This must be called during first-run initialization to ensure
      * the device can operate completely offline.
      */
-    public static void installTermDebRuntime(Activity activity, Runnable whenDone) {
+    public static void installTermUBRuntime(Activity activity, Runnable whenDone) {
         new Thread() {
             @Override
             public void run() {
                 try {
-                    Logger.logInfo(LOG_TAG, "Installing TermDeb offline runtime...");
+                    Logger.logInfo(LOG_TAG, "Installing TermUB offline runtime...");
 
                     Context context = activity.getApplicationContext();
 
-                    // proot is the Debian launch path. proot-distro is bundled as
+                    // proot is the Ubuntu launch path. proot-distro is bundled as
                     // reference scripts only: it is a Python program and the Termux
                     // bootstrap ships no python3, so it cannot launch the guest here.
                     File filesDir = context.getFilesDir();
-                    File debianDir = new File(filesDir, "debian-root");
-                    File readyMarker = new File(filesDir, ".termdeb-runtime-ready");
+                    File ubuntuDir = new File(filesDir, "ubuntu-root");
+                    File readyMarker = new File(filesDir, ".termub-runtime-ready");
 
                     // Fast path: a previous install already validated the runtime. Just make
                     // sure the launch scripts are present and skip the heavy work.
-                    boolean alreadyReady = readyMarker.isFile() && new File(debianDir, "etc/os-release").isFile();
+                    boolean alreadyReady = readyMarker.isFile() && new File(ubuntuDir, "etc/os-release").isFile();
                     if (alreadyReady) {
-                        Logger.logInfo(LOG_TAG, "TermDeb runtime already installed and validated (fast path).");
+                        Logger.logInfo(LOG_TAG, "TermUB runtime already installed and validated (fast path).");
                         try {
-                            installTermDebShellScripts(context, filesDir);
-                            installTermDebGuestScripts(context, filesDir);
-                            installTermDebAdbClient(context, filesDir);
+                            installTermUBShellScripts(context, filesDir);
+                            installTermUBGuestScripts(context, filesDir);
+                            installTermUBAdbClient(context, filesDir);
                         } catch (Exception e) {
                             Logger.logError(LOG_TAG, "Shell script refresh failed (non-fatal): " + e.getMessage());
                         }
                     } else {
                         // Resumable, interruption-safe installation:
-                        //  * The Debian rootfs is extracted into a staging directory and only
-                        //    renamed to debian-root after the whole archive was extracted, so an
+                        //  * The Ubuntu rootfs is extracted into a staging directory and only
+                        //    renamed to ubuntu-root after the whole archive was extracted, so an
                         //    interrupted install never leaves a half-written rootfs. A leftover
                         //    staging directory is removed on the next launch and extraction retried.
                         //  * Every configuration step below is idempotent, so a relaunch after an
                         //    interruption simply continues where it left off.
-                        //  * The .termdeb-runtime-ready marker is written only after the whole
-                        //    runtime has been validated (validateTermDebRuntime()).
+                        //  * The .termub-runtime-ready marker is written only after the whole
+                        //    runtime has been validated (validateTermUBRuntime()).
 
-                        File stagingDir = new File(filesDir, "debian-root.staging");
+                        File stagingDir = new File(filesDir, "ubuntu-root.staging");
                         if (stagingDir.exists()) {
                             Logger.logWarn(LOG_TAG, "Removing leftover staging dir from an interrupted extraction");
-                            FileUtils.deleteFile("termdeb debian staging directory", stagingDir.getAbsolutePath(), true);
+                            FileUtils.deleteFile("termub ubuntu staging directory", stagingDir.getAbsolutePath(), true);
                         }
 
                         // Extract proot binary and its runtime libraries (non-fatal if missing).
                         // proot is NOT part of the core Termux bootstrap, so the offline runtime
-                        // bundles it under termdeb-runtime/proot/{bin,libexec,lib}.
+                        // bundles it under termub-runtime/proot/{bin,libexec,lib}.
                         // NOTE: do NOT use extractAssetDirectory() here - it flattens the directory
                         // structure, so proot's loaders would land at $PREFIX/libexec/loader instead
                         // of $PREFIX/libexec/proot/loader, which is what PROOT_LOADER references.
                         try {
-                            extractAsset(context, TERMDEB_PROOT_DIR + "/bin/proot", new File(filesDir, "usr/bin/proot"));
-                            extractAsset(context, TERMDEB_PROOT_DIR + "/libexec/loader", new File(filesDir, "usr/libexec/proot/loader"));
-                            extractAsset(context, TERMDEB_PROOT_DIR + "/libexec/loader32", new File(filesDir, "usr/libexec/proot/loader32"));
-                            extractAssetDirectory(context, TERMDEB_PROOT_DIR + "/lib", new File(filesDir, "usr/lib"));
+                            extractAsset(context, TERMUB_PROOT_DIR + "/bin/proot", new File(filesDir, "usr/bin/proot"));
+                            extractAsset(context, TERMUB_PROOT_DIR + "/libexec/loader", new File(filesDir, "usr/libexec/proot/loader"));
+                            extractAsset(context, TERMUB_PROOT_DIR + "/libexec/loader32", new File(filesDir, "usr/libexec/proot/loader32"));
+                            extractAssetDirectory(context, TERMUB_PROOT_DIR + "/lib", new File(filesDir, "usr/lib"));
                             Logger.logInfo(LOG_TAG, "proot extracted successfully");
                         } catch (Exception e) {
                             Logger.logError(LOG_TAG, "proot extraction failed (non-fatal): " + e.getMessage());
@@ -1149,69 +1149,69 @@ public final class TermuxInstaller {
 
                         // Extract Box64 binary (non-fatal if missing)
                         try {
-                            extractAsset(context, TERMDEB_BOX64_DIR + "/box64",
+                            extractAsset(context, TERMUB_BOX64_DIR + "/box64",
                                 new File(filesDir, "usr/bin/box64"));
                             Logger.logInfo(LOG_TAG, "Box64 extracted successfully");
                         } catch (Exception e) {
                             Logger.logError(LOG_TAG, "Box64 extraction failed (non-fatal): " + e.getMessage());
                         }
 
-                        // Extract the continuous wrap watcher (termdeb-wrapd). It runs on the
-                        // HOST at session start (backgrounded by termdeb-debian) and keeps the
+                        // Extract the continuous wrap watcher (termub-wrapd). It runs on the
+                        // HOST at session start (backgrounded by termub-ubuntu) and keeps the
                         // transparent Box64 layer up to date while the session runs - AGP
                         // re-extracts x86_64 tools into fresh Gradle transform dirs during a
                         // build, which a one-shot scan cannot see. (Non-fatal if missing.)
                         try {
-                            extractAsset(context, TERMDEB_BOX64_DIR + "/termdeb-wrapd",
-                                new File(filesDir, "usr/bin/termdeb-wrapd"));
-                            setExecutable(new File(filesDir, "usr/bin/termdeb-wrapd"));
-                            Logger.logInfo(LOG_TAG, "termdeb-wrapd extracted successfully");
+                            extractAsset(context, TERMUB_BOX64_DIR + "/termub-wrapd",
+                                new File(filesDir, "usr/bin/termub-wrapd"));
+                            setExecutable(new File(filesDir, "usr/bin/termub-wrapd"));
+                            Logger.logInfo(LOG_TAG, "termub-wrapd extracted successfully");
                         } catch (Exception e) {
-                            Logger.logError(LOG_TAG, "termdeb-wrapd extraction failed (non-fatal): " + e.getMessage());
+                            Logger.logError(LOG_TAG, "termub-wrapd extraction failed (non-fatal): " + e.getMessage());
                         }
 
                         // Extract proot-distro scripts (non-fatal if missing)
                         try {
-                            extractAssetDirectory(context, TERMDEB_PROOT_DISTRO_DIR,
+                            extractAssetDirectory(context, TERMUB_PROOT_DISTRO_DIR,
                                 new File(filesDir, "usr/share/proot-distro"));
                             Logger.logInfo(LOG_TAG, "proot-distro extracted successfully");
                         } catch (Exception e) {
                             Logger.logError(LOG_TAG, "proot-distro extraction failed (non-fatal): " + e.getMessage());
                         }
 
-                        // Extract Debian rootfs (large file). Extract into staging, then rename
+                        // Extract Ubuntu rootfs (large file). Extract into staging, then rename
                         // atomically so an interrupted extraction is detected and retried on the
                         // next launch instead of leaving a corrupt rootfs.
-                        if (!debianDir.exists()) {
+                        if (!ubuntuDir.exists()) {
                             try {
                                 if (!stagingDir.mkdirs() && !stagingDir.isDirectory()) {
                                     throw new Exception("Failed to create staging dir " + stagingDir.getAbsolutePath());
                                 }
-                                extractDebianRootfs(context, stagingDir);
-                                if (!stagingDir.renameTo(debianDir)) {
-                                    throw new Exception("Failed to move staged rootfs to " + debianDir.getAbsolutePath());
+                                extractUbuntuRootfs(context, stagingDir);
+                                if (!stagingDir.renameTo(ubuntuDir)) {
+                                    throw new Exception("Failed to move staged rootfs to " + ubuntuDir.getAbsolutePath());
                                 }
-                                Logger.logInfo(LOG_TAG, "Debian rootfs extracted and staged successfully");
+                                Logger.logInfo(LOG_TAG, "Ubuntu rootfs extracted and staged successfully");
                             } catch (Exception e) {
-                                Logger.logError(LOG_TAG, "Debian rootfs extraction failed (non-fatal, will retry on next launch): " + e.getMessage());
+                                Logger.logError(LOG_TAG, "Ubuntu rootfs extraction failed (non-fatal, will retry on next launch): " + e.getMessage());
                             }
                         }
 
-                        // Configure the extracted Debian rootfs: welcome message, filesystem
+                        // Configure the extracted Ubuntu rootfs: welcome message, filesystem
                         // layout, merged /usr, Android supplementary group names and DNS
                         // servers (idempotent, non-fatal).
                         try {
-                            configureDebianRootfs(context, filesDir);
+                            configureUbuntuRootfs(context, filesDir);
                         } catch (Exception e) {
-                            Logger.logError(LOG_TAG, "Debian rootfs configuration failed (non-fatal): " + e.getMessage());
+                            Logger.logError(LOG_TAG, "Ubuntu rootfs configuration failed (non-fatal): " + e.getMessage());
                         }
 
                         // Extract the x86_64 glibc runtime libraries into the guest. box64 needs
                         // these (libc, ld-linux-x86-64, libgcc_s, libstdc++, zlib) to run
                         // dynamically-linked x86_64 binaries such as aapt2 (non-fatal if missing).
-                        if (debianDir.exists()) {
+                        if (ubuntuDir.exists()) {
                             try {
-                                extractTarAsset(context, TERMDEB_BOX64_LIBS_DIR + "/box64-libs.tar.gz", debianDir);
+                                extractTarAsset(context, TERMUB_BOX64_LIBS_DIR + "/box64-libs.tar.gz", ubuntuDir);
                                 Logger.logInfo(LOG_TAG, "Box64 x86_64 libraries extracted successfully");
                             } catch (Exception e) {
                                 Logger.logError(LOG_TAG, "Box64 x86_64 libraries extraction failed (non-fatal): " + e.getMessage());
@@ -1225,10 +1225,10 @@ public final class TermuxInstaller {
                             }
                         }
 
-                        // Extract TermDeb configuration scripts (non-fatal)
+                        // Extract TermUB configuration scripts (non-fatal)
                         try {
-                            extractAssetDirectory(context, TERMDEB_CONFIG_DIR,
-                                new File(filesDir, "usr/share/termdeb/config"));
+                            extractAssetDirectory(context, TERMUB_CONFIG_DIR,
+                                new File(filesDir, "usr/share/termub/config"));
                         } catch (Exception e) {
                             Logger.logError(LOG_TAG, "Config extraction failed (non-fatal): " + e.getMessage());
                         }
@@ -1242,26 +1242,26 @@ public final class TermuxInstaller {
                             Logger.logError(LOG_TAG, "Bootstrap shebang fix failed (non-fatal): " + e.getMessage());
                         }
 
-                        // Install TermDeb shell scripts into $PREFIX/bin/
+                        // Install TermUB shell scripts into $PREFIX/bin/
                         try {
-                            installTermDebShellScripts(context, filesDir);
+                            installTermUBShellScripts(context, filesDir);
                         } catch (Exception e) {
                             Logger.logError(LOG_TAG, "Shell script installation failed (non-fatal): " + e.getMessage());
                         }
 
-                        // Install TermDeb shell scripts into the Debian guest (so
-                        // termdeb-host / termdeb-storage / termdeb-provision / termdeb-syscheck
-                        // work from inside Debian too).
+                        // Install TermUB shell scripts into the Ubuntu guest (so
+                        // termub-host / termub-storage / termub-provision / termub-syscheck
+                        // work from inside Ubuntu too).
                         try {
-                            installTermDebGuestScripts(context, filesDir);
+                            installTermUBGuestScripts(context, filesDir);
                         } catch (Exception e) {
                             Logger.logError(LOG_TAG, "Guest shell script installation failed (non-fatal): " + e.getMessage());
                         }
 
                         // Install the ADB bridge guest client as /usr/bin/adb so
-                        // programs inside Debian use the normal adb interface.
+                        // programs inside Ubuntu use the normal adb interface.
                         try {
-                            installTermDebAdbClient(context, filesDir);
+                            installTermUBAdbClient(context, filesDir);
                         } catch (Exception e) {
                             Logger.logError(LOG_TAG, "ADB client installation failed (non-fatal): " + e.getMessage());
                         }
@@ -1271,14 +1271,14 @@ public final class TermuxInstaller {
                         setExecutable(new File(filesDir, "usr/libexec/proot/loader"));
                         setExecutable(new File(filesDir, "usr/libexec/proot/loader32"));
                         setExecutable(new File(filesDir, "usr/bin/box64"));
-                        setExecutable(new File(filesDir, "usr/bin/termdeb-debian"));
-                        setExecutable(new File(filesDir, "usr/bin/termdeb-host"));
-                        setExecutable(new File(filesDir, "usr/bin/termdeb-storage"));
-                        setExecutable(new File(filesDir, "usr/bin/termdeb-native"));
-                        setExecutable(new File(filesDir, "usr/bin/termdeb-syscheck"));
-                        setExecutable(new File(filesDir, "usr/bin/termdeb-provision"));
-                        setExecutable(new File(filesDir, "usr/bin/termdeb-shell-wrapper"));
-                        setExecutable(new File(filesDir, "usr/bin/termdeb-exec"));
+                        setExecutable(new File(filesDir, "usr/bin/termub-ubuntu"));
+                        setExecutable(new File(filesDir, "usr/bin/termub-host"));
+                        setExecutable(new File(filesDir, "usr/bin/termub-storage"));
+                        setExecutable(new File(filesDir, "usr/bin/termub-native"));
+                        setExecutable(new File(filesDir, "usr/bin/termub-syscheck"));
+                        setExecutable(new File(filesDir, "usr/bin/termub-provision"));
+                        setExecutable(new File(filesDir, "usr/bin/termub-shell-wrapper"));
+                        setExecutable(new File(filesDir, "usr/bin/termub-exec"));
 
                         // Setup Box64 ELF detection wrapper (non-fatal)
                         try {
@@ -1295,29 +1295,29 @@ public final class TermuxInstaller {
                             Logger.logError(LOG_TAG, "Runtime config write failed (non-fatal): " + e.getMessage());
                         }
 
-                        // Validate the whole runtime (Debian + merged usr + Box64 + proot + DNS).
+                        // Validate the whole runtime (Ubuntu + merged usr + Box64 + proot + DNS).
                         // The ready marker is written ONLY if validation passes, so a failed or
                         // interrupted install is re-attempted on the next launch.
-                        boolean valid = validateTermDebRuntime(filesDir);
+                        boolean valid = validateTermUBRuntime(filesDir);
                         if (valid) {
                             writeReadyMarker(filesDir);
-                            Logger.logInfo(LOG_TAG, "TermDeb runtime installed AND validated successfully.");
+                            Logger.logInfo(LOG_TAG, "TermUB runtime installed AND validated successfully.");
                         } else {
-                            Logger.logError(LOG_TAG, "TermDeb runtime validation FAILED - first start will re-attempt installation.");
+                            Logger.logError(LOG_TAG, "TermUB runtime validation FAILED - first start will re-attempt installation.");
                         }
                     }
 
                 } catch (Exception e) {
-                    Logger.logError(LOG_TAG, "TermDeb runtime installation failed (non-fatal): " + e.getMessage());
+                    Logger.logError(LOG_TAG, "TermUB runtime installation failed (non-fatal): " + e.getMessage());
                     Logger.logStackTraceWithMessage(LOG_TAG, "Installation Error", e);
                     // Do NOT call showBootstrapErrorDialog here - it deletes the entire prefix
-                    // directory including the bootstrap and libandroid-support.so. TermDeb
-                    // offline features (Debian, Box64) are optional; the native shell must
+                    // directory including the bootstrap and libandroid-support.so. TermUB
+                    // offline features (Ubuntu, Box64) are optional; the native shell must
                     // still work even if the offline runtime fails to install.
                 }
 
                 // ALWAYS launch the terminal session, even if offline runtime install failed.
-                // The native TermDeb shell works fine with just the Termux bootstrap.
+                // The native TermUB shell works fine with just the Termux bootstrap.
                 activity.runOnUiThread(whenDone);
             }
         }.start();
@@ -1354,7 +1354,7 @@ public final class TermuxInstaller {
     private static void extractTarAsset(Context context, String assetPath, File destDir) throws Exception {
         try {
             // AGP may transparently decompress .tar.gz assets to plain .tar during
-            // packaging (it does for the debian rootfs and box64-libs), so fall back
+            // packaging (it does for the ubuntu rootfs and box64-libs), so fall back
             // to the uncompressed name if the .gz variant is not present.
             String actualAsset = assetPath;
             boolean assetExists = false;
@@ -1369,7 +1369,7 @@ public final class TermuxInstaller {
             }
 
             java.io.InputStream is = context.getAssets().open(actualAsset);
-            File tmpTar = File.createTempFile("termdeb-asset", ".tar", context.getCacheDir());
+            File tmpTar = File.createTempFile("termub-asset", ".tar", context.getCacheDir());
             java.io.FileOutputStream fos = new java.io.FileOutputStream(tmpTar);
             byte[] buffer = new byte[8192];
             int read;
@@ -1444,24 +1444,24 @@ public final class TermuxInstaller {
     }
 
     /**
-     * Extract Debian rootfs from bundled tar.xz assets.
+     * Extract Ubuntu rootfs from bundled tar.xz assets.
      * Uses streaming extraction to avoid loading the entire archive into RAM.
      * The archive is extracted incrementally to handle large rootfs files.
      */
-    private static void extractDebianRootfs(Context context, File destDir) throws Exception {
-        Logger.logInfo(LOG_TAG, "Extracting Debian rootfs to " + destDir.getAbsolutePath());
+    private static void extractUbuntuRootfs(Context context, File destDir) throws Exception {
+        Logger.logInfo(LOG_TAG, "Extracting Ubuntu rootfs to " + destDir.getAbsolutePath());
 
-        // List Debian rootfs assets
-        String[] debianAssets = context.getAssets().list(TERMDEB_DEBIAN_DIR);
-        if (debianAssets == null || debianAssets.length == 0) {
-            Logger.logError(LOG_TAG, "No Debian rootfs assets found");
+        // List Ubuntu rootfs assets
+        String[] ubuntuAssets = context.getAssets().list(TERMUB_UBUNTU_DIR);
+        if (ubuntuAssets == null || ubuntuAssets.length == 0) {
+            Logger.logError(LOG_TAG, "No Ubuntu rootfs assets found");
             return;
         }
 
-        for (String asset : debianAssets) {
+        for (String asset : ubuntuAssets) {
             if (asset.endsWith(".tar.xz") || asset.endsWith(".tar.gz") || asset.endsWith(".tar")) {
                 // Extract the tarball using streaming
-                java.io.InputStream is = context.getAssets().open(TERMDEB_DEBIAN_DIR + "/" + asset);
+                java.io.InputStream is = context.getAssets().open(TERMUB_UBUNTU_DIR + "/" + asset);
                 File tarFile = new File(destDir, asset);
                 java.io.FileOutputStream fos = new java.io.FileOutputStream(tarFile);
                 byte[] buffer = new byte[65536];
@@ -1477,7 +1477,7 @@ public final class TermuxInstaller {
                 fos.close();
                 is.close();
 
-                Logger.logInfo(LOG_TAG, "Debian rootfs extracted: " + (total / (1024 * 1024)) + " MB");
+                Logger.logInfo(LOG_TAG, "Ubuntu rootfs extracted: " + (total / (1024 * 1024)) + " MB");
 
                 // Extract the tarball, picking the flag to match the archive compression
                 try {
@@ -1503,10 +1503,10 @@ public final class TermuxInstaller {
 
                     // Clean up the tarball after successful extraction
                     tarFile.delete();
-                    Logger.logInfo(LOG_TAG, "Debian rootfs extracted successfully");
+                    Logger.logInfo(LOG_TAG, "Ubuntu rootfs extracted successfully");
                 } catch (Exception e) {
-                    Logger.logError(LOG_TAG, "Debian rootfs tar extraction failed: " + e.getMessage());
-                    Logger.logInfo(LOG_TAG, "Debian rootfs tarball preserved at: " + tarFile.getAbsolutePath());
+                    Logger.logError(LOG_TAG, "Ubuntu rootfs tar extraction failed: " + e.getMessage());
+                    Logger.logInfo(LOG_TAG, "Ubuntu rootfs tarball preserved at: " + tarFile.getAbsolutePath());
                 }
 
                 break; // Only extract one rootfs archive
@@ -1515,39 +1515,39 @@ public final class TermuxInstaller {
     }
 
     /**
-     * Configure the extracted Debian rootfs with TermDeb-specific files:
-     * - A welcome message (/etc/profile.d/termdeb-welcome.sh) shown on login that
+     * Configure the extracted Ubuntu rootfs with TermUB-specific files:
+     * - A welcome message (/etc/profile.d/termub-welcome.sh) shown on login that
      *   informs the user about the system, box64 and storage.
      * - /etc/group entries for the Android supplementary group ids the process
      *   carries (inet, everybody, app cache/shared gids, ...). Without these the
-     *   `groups`, `id` and `ls -l` commands inside Debian warn that they cannot
+     *   `groups`, `id` and `ls -l` commands inside Ubuntu warn that they cannot
      *   find a name for the group ids, even though the groups themselves work.
      * - /etc/resolv.conf with the device's real DNS servers so that DNS resolution
-     *   (and therefore all networking) works inside the guest. The Debian trixie
+     *   (and therefore all networking) works inside the guest. The Ubuntu 26.04 LTS
      *   rootfs ships an empty resolv.conf, so without this every name lookup in
-     *   Debian fails with "Temporary failure in name resolution".
+     *   Ubuntu fails with "Temporary failure in name resolution".
      * Non-fatal: the shell works fine even if this fails.
      */
-    private static void configureDebianRootfs(Context context, File filesDir) {
-        File debianRoot = new File(filesDir, "debian-root");
-        if (!debianRoot.isDirectory()) return;
+    private static void configureUbuntuRootfs(Context context, File filesDir) {
+        File ubuntuRoot = new File(filesDir, "ubuntu-root");
+        if (!ubuntuRoot.isDirectory()) return;
 
-        // 1. Install the welcome message shown on Debian login (idempotent).
+        // 1. Install the welcome message shown on Ubuntu login (idempotent).
         try {
-            File profileDir = new File(debianRoot, "etc/profile.d");
+            File profileDir = new File(ubuntuRoot, "etc/profile.d");
             profileDir.mkdirs();
             String welcome = "#!/bin/sh\n" +
-                "# TermDeb welcome message (generated at install time)\n" +
+                "# TermUB welcome message (generated at install time)\n" +
                 "[ -t 0 ] || return 0\n\n" +
                 "# Report the actual runtime mode: systemd (native, real root) or proot.\n" +
                 "if [ -d /run/systemd/system ] && [ -e /run/systemd/pid1 ]; then\n" +
                 "  RUNTIME=\"systemd as PID 1 (native mode)\"\n" +
                 "else\n" +
-                "  RUNTIME=\"proot mode (no real root; systemd needs root, see 'termdeb-syscheck')\"\n" +
+                "  RUNTIME=\"proot mode (no real root; systemd needs root, see 'termub-syscheck')\"\n" +
                 "fi\n\n" +
                 "echo \"\"\n" +
-                "echo -e \"\\033[1;32m   Welcome to TermDeb Debian!\\033[0m\"\n" +
-                "echo -e \"\\033[1;36m   OS:\\033[0m      Debian 13 (trixie) - ARM64 (full userspace)\"\n" +
+                "echo -e \"\\033[1;32m   Welcome to TermUB Ubuntu!\\033[0m\"\n" +
+                "echo -e \"\\033[1;36m   OS:\\033[0m      Ubuntu 26.04 LTS (Resolute Raccoon) - ARM64 (full userspace)\"\n" +
                 "echo -e \"\\033[1;36m   Runtime:\\033[0m \\$RUNTIME\"\n" +
                 "echo \"\"\n" +
                 "echo -e \"\\033[1;36m   Box64\\033[0m (x86_64 emulation):\"\n" +
@@ -1558,20 +1558,20 @@ public final class TermuxInstaller {
                 "echo \"\"\n" +
                 "echo -e \"\\033[1;36m   Storage:\\033[0m\"\n" +
                 "echo \"   Android shared storage is mounted at /sdcard\"\n" +
-                "echo -e \"   Grant access with \\033[1;33m'termdeb-storage'\\033[0m (asks TermDeb for storage permission).\"\n" +
+                "echo -e \"   Grant access with \\033[1;33m'termub-storage'\\033[0m (asks TermUB for storage permission).\"\n" +
                 "echo \"\"\n" +
-                "echo -e \"   Run \\033[1;33m'termdeb-host'\\033[0m to return to the native TermDeb shell.\"\n" +
-                "echo -e \"   Run \\033[1;33m'termdeb-syscheck'\\033[0m for systemd/kernel diagnostics.\"\n" +
+                "echo -e \"   Run \\033[1;33m'termub-host'\\033[0m to return to the native TermUB shell.\"\n" +
+                "echo -e \"   Run \\033[1;33m'termub-syscheck'\\033[0m for systemd/kernel diagnostics.\"\n" +
                 "echo \"\"\n";
-            java.io.FileWriter welcomeWriter = new java.io.FileWriter(new File(profileDir, "termdeb-welcome.sh"));
+            java.io.FileWriter welcomeWriter = new java.io.FileWriter(new File(profileDir, "termub-welcome.sh"));
             welcomeWriter.write(welcome);
             welcomeWriter.close();
 
             // 1b. Colorful prompt, ls/grep colors and colored man pages for the
-            // Debian session. The guest shell emits no color codes by default
+            // Ubuntu session. The guest shell emits no color codes by default
             // (plain PS1, uncolored ls), which is why the terminal looks white.
             String colors = "#!/bin/sh\n" +
-                "# TermDeb color configuration (generated at install time)\n" +
+                "# TermUB color configuration (generated at install time)\n" +
                 "[ -t 0 ] || return 0\n\n" +
                 "# Colorful root prompt: user@host:cwd#\n" +
                 "PS1='\\[\\e[1;32m\\]\\u\\[\\e[0m\\]@\\[\\e[1;36m\\]\\h\\[\\e[0m\\]:\\[\\e[1;34m\\]\\w\\[\\e[0m\\]\\$ '\n\n" +
@@ -1594,7 +1594,7 @@ public final class TermuxInstaller {
                 "export LESS_TERMCAP_so=$'\\e[1;33m'\n" +
                 "export LESS_TERMCAP_ue=$'\\e[0m'\n" +
                 "export LESS_TERMCAP_us=$'\\e[1;4;32m'\n";
-            java.io.FileWriter colorsWriter = new java.io.FileWriter(new File(profileDir, "termdeb-colors.sh"));
+            java.io.FileWriter colorsWriter = new java.io.FileWriter(new File(profileDir, "termub-colors.sh"));
             colorsWriter.write(colors);
             colorsWriter.close();
         } catch (Exception e) {
@@ -1604,7 +1604,7 @@ public final class TermuxInstaller {
         // 2. Add Android supplementary group names to the guest /etc/group so that
         // `groups`, `id` and `ls -l` resolve names instead of printing warnings.
         try {
-            File groupFile = new File(debianRoot, "etc/group");
+            File groupFile = new File(ubuntuRoot, "etc/group");
             if (!groupFile.isFile()) return;
 
             StringBuilder existing = new StringBuilder();
@@ -1665,35 +1665,35 @@ public final class TermuxInstaller {
             Logger.logError(LOG_TAG, "Android group setup failed (non-fatal): " + e.getMessage());
         }
 
-        // 2.5. Filesystem layout for a proper Linux userspace. The Debian trixie rootfs
+        // 2.5. Filesystem layout for a proper Linux userspace. The Ubuntu 26.04 LTS rootfs
         // ships mostly-empty /dev, /proc, /sys and /run directories and is missing
         // /dev/pts and /dev/shm entirely. Create the full layout with correct
         // permissions so both proot mode (which binds into these) and native mode
         // (which mounts into them) work. Also write /etc/hosts, /etc/hostname and an
         // /etc/fstab documenting the expected mounts.
         try {
-            ensureDir(new File(debianRoot, "dev/pts"), 0755);
-            ensureDir(new File(debianRoot, "dev/shm"), 01777);
-            ensureDir(new File(debianRoot, "proc"), 0555);
-            ensureDir(new File(debianRoot, "sys"), 0555);
-            ensureDir(new File(debianRoot, "run"), 0755);
-            ensureDir(new File(debianRoot, "run/lock"), 01777);
-            ensureDir(new File(debianRoot, "tmp"), 01777);
-            ensureDir(new File(debianRoot, "var/tmp"), 01777);
-            ensureDir(new File(debianRoot, "root"), 0700);
-            ensureDir(new File(debianRoot, "home"), 0755);
-            ensureDir(new File(debianRoot, "mnt"), 0755);
+            ensureDir(new File(ubuntuRoot, "dev/pts"), 0755);
+            ensureDir(new File(ubuntuRoot, "dev/shm"), 01777);
+            ensureDir(new File(ubuntuRoot, "proc"), 0555);
+            ensureDir(new File(ubuntuRoot, "sys"), 0555);
+            ensureDir(new File(ubuntuRoot, "run"), 0755);
+            ensureDir(new File(ubuntuRoot, "run/lock"), 01777);
+            ensureDir(new File(ubuntuRoot, "tmp"), 01777);
+            ensureDir(new File(ubuntuRoot, "var/tmp"), 01777);
+            ensureDir(new File(ubuntuRoot, "root"), 0700);
+            ensureDir(new File(ubuntuRoot, "home"), 0755);
+            ensureDir(new File(ubuntuRoot, "mnt"), 0755);
 
             // /etc/hostname and /etc/hosts so hostname(1) and name resolution work.
-            File hostnameFile = new File(debianRoot, "etc/hostname");
+            File hostnameFile = new File(ubuntuRoot, "etc/hostname");
             if (!hostnameFile.isFile()) {
                 java.io.FileWriter hw = new java.io.FileWriter(hostnameFile);
-                hw.write("termdeb\n");
+                hw.write("termub\n");
                 hw.close();
             }
-            File hostsFile = new File(debianRoot, "etc/hosts");
+            File hostsFile = new File(ubuntuRoot, "etc/hosts");
             String hosts = "127.0.0.1 localhost\n" +
-                "127.0.1.1 termdeb\n" +
+                "127.0.1.1 termub\n" +
                 "::1     localhost ip6-localhost ip6-loopback\n" +
                 "ff02::1 ip6-allnodes\n" +
                 "ff02::2 ip6-allrouters\n";
@@ -1705,10 +1705,10 @@ public final class TermuxInstaller {
 
             // /etc/fstab: informational in proot mode (proot emulates binds), used by
             // native/systemd mode for the real mounts.
-            File fstabFile = new File(debianRoot, "etc/fstab");
+            File fstabFile = new File(ubuntuRoot, "etc/fstab");
             if (!fstabFile.isFile()) {
                 java.io.FileWriter fw = new java.io.FileWriter(fstabFile);
-                fw.write("# TermDeb mounts (proot mode: emulated; native/systemd mode: real)\n" +
+                fw.write("# TermUB mounts (proot mode: emulated; native/systemd mode: real)\n" +
                     "proc    /proc           proc    defaults        0 0\n" +
                     "sysfs   /sys            sysfs   defaults        0 0\n" +
                     "devpts  /dev/pts        devpts  gid=5,mode=620 0 0\n" +
@@ -1725,7 +1725,7 @@ public final class TermuxInstaller {
         // left inside the rootfs. The current design binds the host box64 into the guest
         // at /usr/local/bin/box64 at launch, and a leftover placeholder would shadow it.
         try {
-            File staleBox64 = new File(debianRoot, "usr/local/bin/box64");
+            File staleBox64 = new File(ubuntuRoot, "usr/local/bin/box64");
             if (staleBox64.isFile() && staleBox64.length() == 0) {
                 staleBox64.delete();
                 Logger.logInfo(LOG_TAG, "Removed stale 0-byte guest /usr/local/bin/box64 placeholder");
@@ -1735,12 +1735,12 @@ public final class TermuxInstaller {
         }
 
         // 3. Write the device's DNS servers into the guest /etc/resolv.conf and the
-        // host $PREFIX/etc/resolv.conf. The Debian trixie rootfs ships an empty
-        // resolv.conf, so without real nameservers every DNS lookup inside Debian
+        // host $PREFIX/etc/resolv.conf. The Ubuntu 26.04 LTS rootfs ships an empty
+        // resolv.conf, so without real nameservers every DNS lookup inside Ubuntu
         // fails ("Temporary failure in name resolution") and the terminal appears
         // to have no network at all. Writing both files keeps the guest working
         // immediately after install, and the proot launch binds the host file into
-        // the guest (termdeb-debian: -b $PREFIX/etc/resolv.conf:/etc/resolv.conf)
+        // the guest (termub-ubuntu: -b $PREFIX/etc/resolv.conf:/etc/resolv.conf)
         // so DNS stays correct across network/VPN changes.
         try {
             List<InetAddress> dnsServers = getAndroidDnsServers(context);
@@ -1748,19 +1748,19 @@ public final class TermuxInstaller {
                 Logger.logWarn(LOG_TAG, "No Android DNS servers found, keeping existing resolv.conf");
             } else {
                 StringBuilder resolvConf = new StringBuilder();
-                resolvConf.append("# Generated by TermDeb at install time from the active Android network.\n");
+                resolvConf.append("# Generated by TermUB at install time from the active Android network.\n");
                 for (InetAddress dns : dnsServers) {
                     resolvConf.append("nameserver ").append(dns.getHostAddress()).append('\n');
                 }
 
-                File guestResolvConf = new File(debianRoot, "etc/resolv.conf");
+                File guestResolvConf = new File(ubuntuRoot, "etc/resolv.conf");
                 java.io.FileWriter guestWriter = new java.io.FileWriter(guestResolvConf);
                 guestWriter.write(resolvConf.toString());
                 guestWriter.close();
                 Logger.logInfo(LOG_TAG, "Wrote " + dnsServers.size() + " nameserver(s) to " + guestResolvConf.getAbsolutePath());
 
                 // Keep the host resolv.conf in sync: it is bound into the guest at
-                // proot launch time (see termdeb-debian), so it must carry the same
+                // proot launch time (see termub-ubuntu), so it must carry the same
                 // working nameservers, not the bootstrap's static defaults.
                 File hostResolvConf = new File(filesDir, "usr/etc/resolv.conf");
                 if (hostResolvConf.isFile()) {
@@ -1846,21 +1846,21 @@ public final class TermuxInstaller {
 
     /**
      * Make the guest rootfs a proper merged-usr layout: /bin, /sbin, /lib and /lib64
-     * must be symlinks into /usr. Debian 13 (trixie) ships /bin, /sbin and /lib
+     * must be symlinks into /usr. Ubuntu 26.04 LTS (Resolute Raccoon) ships /bin, /sbin and /lib
      * as symlinks already, but /lib64 is a real (empty) directory. The box64 x86_64
      * library bundle extracts ld-linux-x86-64.so.2 into /lib64, so move the contents
      * into /usr/lib64 first, then replace the directory with the symlink.
      */
     private static void fixupMergedUsr(File filesDir) {
-        File debianRoot = new File(filesDir, "debian-root");
-        if (!debianRoot.isDirectory()) return;
+        File ubuntuRoot = new File(filesDir, "ubuntu-root");
+        if (!ubuntuRoot.isDirectory()) return;
 
-        ensureUsrSymlink(debianRoot, "bin", "usr/bin");
-        ensureUsrSymlink(debianRoot, "sbin", "usr/sbin");
-        ensureUsrSymlink(debianRoot, "lib", "usr/lib");
+        ensureUsrSymlink(ubuntuRoot, "bin", "usr/bin");
+        ensureUsrSymlink(ubuntuRoot, "sbin", "usr/sbin");
+        ensureUsrSymlink(ubuntuRoot, "lib", "usr/lib");
 
-        File lib64 = new File(debianRoot, "lib64");
-        File usrLib64 = new File(debianRoot, "usr/lib64");
+        File lib64 = new File(ubuntuRoot, "lib64");
+        File usrLib64 = new File(ubuntuRoot, "usr/lib64");
         if (lib64.isDirectory() && !isSymlink(lib64)) {
             File[] entries = lib64.listFiles();
             if (entries != null && entries.length > 0) {
@@ -1880,7 +1880,7 @@ public final class TermuxInstaller {
             }
             lib64.delete();
         }
-        ensureUsrSymlink(debianRoot, "lib64", "usr/lib64");
+        ensureUsrSymlink(ubuntuRoot, "lib64", "usr/lib64");
     }
 
     /** Turn a top-level rootfs directory into a symlink to a /usr path if it is not one yet. */
@@ -1912,23 +1912,23 @@ public final class TermuxInstaller {
     }
 
     /**
-     * Write install-time runtime facts to $PREFIX/share/termdeb/termdeb-runtime.json.
+     * Write install-time runtime facts to $PREFIX/share/termub/termub-runtime.json.
      * These are informational; the shell scripts re-detect capabilities at session start
-     * (termdeb-debian / termdeb-native / termdeb-syscheck), since root/su availability and
+     * (termub-ubuntu / termub-native / termub-syscheck), since root/su availability and
      * kernel features are dynamic.
      */
     private static void writeRuntimeConfigFile(Context context, File filesDir) throws Exception {
-        File configDir = new File(filesDir, "usr/share/termdeb");
+        File configDir = new File(filesDir, "usr/share/termub");
         configDir.mkdirs();
 
         String arch = Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "unknown";
-        String debianVersion = "unknown";
-        File osRelease = new File(filesDir, "debian-root/etc/os-release");
+        String ubuntuVersion = "unknown";
+        File osRelease = new File(filesDir, "ubuntu-root/etc/os-release");
         if (osRelease.isFile()) {
             String content = readFileContents(osRelease);
             for (String line : content.split("\n")) {
                 if (line.startsWith("VERSION_ID=")) {
-                    debianVersion = line.substring("VERSION_ID=".length()).replace("\"", "");
+                    ubuntuVersion = line.substring("VERSION_ID=".length()).replace("\"", "");
                     break;
                 }
             }
@@ -1936,20 +1936,20 @@ public final class TermuxInstaller {
 
         StringBuilder json = new StringBuilder();
         json.append("{\n");
-        json.append("  \"termdeb_version\": \"").append(getTermDebVersion(context)).append("\",\n");
-        json.append("  \"runtime\": \"debian\",\n");
-        json.append("  \"debian_version\": \"").append(debianVersion).append("\",\n");
+        json.append("  \"termub_version\": \"").append(getTermUBVersion(context)).append("\",\n");
+        json.append("  \"runtime\": \"ubuntu\",\n");
+        json.append("  \"ubuntu_version\": \"").append(ubuntuVersion).append("\",\n");
         json.append("  \"arch\": \"").append(arch).append("\",\n");
         json.append("  \"kernel\": \"").append(System.getProperty("os.version", "unknown")).append("\",\n");
         json.append("  \"cgroup_v2\": ").append(new File("/sys/fs/cgroup/cgroup.controllers").canRead()).append(",\n");
         json.append("  \"root_available\": ").append(isRootAvailable()).append(",\n");
-        json.append("  \"systemd_provisioned\": ").append(new File(filesDir, "debian-root/etc/termdeb-provisioned").isFile()).append("\n");
+        json.append("  \"systemd_provisioned\": ").append(new File(filesDir, "ubuntu-root/etc/termub-provisioned").isFile()).append("\n");
         json.append("}\n");
 
-        java.io.FileWriter writer = new java.io.FileWriter(new File(configDir, "termdeb-runtime.json"));
+        java.io.FileWriter writer = new java.io.FileWriter(new File(configDir, "termub-runtime.json"));
         writer.write(json.toString());
         writer.close();
-        Logger.logInfo(LOG_TAG, "Runtime config written to " + configDir.getAbsolutePath() + "/termdeb-runtime.json");
+        Logger.logInfo(LOG_TAG, "Runtime config written to " + configDir.getAbsolutePath() + "/termub-runtime.json");
     }
 
     /** Best-effort check whether a root shell (su) exists on this device. */
@@ -1975,49 +1975,49 @@ public final class TermuxInstaller {
     }
 
     /**
-     * Validate the installed runtime before declaring TermDeb ready. Checks the Debian
+     * Validate the installed runtime before declaring TermUB ready. Checks the Ubuntu
      * rootfs (os-release, merged /usr, DNS, filesystem layout, core tools), the proot
      * binary and its loaders, the Box64 stack (host binary, guest auto-router, guest
-     * x86_64 glibc runtime) and the TermDeb launch scripts. Logs every check so failures
+     * x86_64 glibc runtime) and the TermUB launch scripts. Logs every check so failures
      * are diagnosable, and returns false if anything required is missing so the caller
      * does not write the ready marker (install is retried on next launch).
      */
-    private static boolean validateTermDebRuntime(File filesDir) {
-        File debianRoot = new File(filesDir, "debian-root");
+    private static boolean validateTermUBRuntime(File filesDir) {
+        File ubuntuRoot = new File(filesDir, "ubuntu-root");
         List<String> passed = new ArrayList<>();
         List<String> failed = new ArrayList<>();
 
-        boolean hasRootfs = debianRoot.isDirectory();
+        boolean hasRootfs = ubuntuRoot.isDirectory();
 
-        // 1. Debian identification
+        // 1. Ubuntu identification
         boolean osReleaseOk = false;
         if (hasRootfs) {
-            File osRelease = new File(debianRoot, "etc/os-release");
-            osReleaseOk = osRelease.isFile() && readFileContents(osRelease).contains("Debian");
+            File osRelease = new File(ubuntuRoot, "etc/os-release");
+            osReleaseOk = osRelease.isFile() && readFileContents(osRelease).contains("Ubuntu");
         }
-        addValidationResult(passed, failed, "Debian os-release", osReleaseOk);
+        addValidationResult(passed, failed, "Ubuntu os-release", osReleaseOk);
 
         // 2. Merged /usr
         boolean mergedUsrOk = hasRootfs &&
-            isSymlink(new File(debianRoot, "bin")) &&
-            isSymlink(new File(debianRoot, "sbin")) &&
-            isSymlink(new File(debianRoot, "lib")) &&
-            isSymlink(new File(debianRoot, "lib64"));
+            isSymlink(new File(ubuntuRoot, "bin")) &&
+            isSymlink(new File(ubuntuRoot, "sbin")) &&
+            isSymlink(new File(ubuntuRoot, "lib")) &&
+            isSymlink(new File(ubuntuRoot, "lib64"));
         addValidationResult(passed, failed, "merged /usr (/bin /sbin /lib /lib64 -> usr/*)", mergedUsrOk);
 
         // 3. Filesystem layout
         boolean fsLayoutOk = hasRootfs &&
-            new File(debianRoot, "dev").isDirectory() &&
-            new File(debianRoot, "dev/pts").isDirectory() &&
-            new File(debianRoot, "dev/shm").isDirectory() &&
-            new File(debianRoot, "proc").isDirectory() &&
-            new File(debianRoot, "sys").isDirectory() &&
-            new File(debianRoot, "run").isDirectory() &&
-            new File(debianRoot, "tmp").isDirectory();
+            new File(ubuntuRoot, "dev").isDirectory() &&
+            new File(ubuntuRoot, "dev/pts").isDirectory() &&
+            new File(ubuntuRoot, "dev/shm").isDirectory() &&
+            new File(ubuntuRoot, "proc").isDirectory() &&
+            new File(ubuntuRoot, "sys").isDirectory() &&
+            new File(ubuntuRoot, "run").isDirectory() &&
+            new File(ubuntuRoot, "tmp").isDirectory();
         addValidationResult(passed, failed, "filesystem layout (/dev/pts /dev/shm /proc /sys /run /tmp)", fsLayoutOk);
 
         // 4. DNS (resolv.conf must be non-empty, else the guest has no network)
-        boolean dnsOk = hasRootfs && new File(debianRoot, "etc/resolv.conf").length() > 0;
+        boolean dnsOk = hasRootfs && new File(ubuntuRoot, "etc/resolv.conf").length() > 0;
         addValidationResult(passed, failed, "guest /etc/resolv.conf (DNS)", dnsOk);
 
         // 5. proot + loaders
@@ -2027,40 +2027,40 @@ public final class TermuxInstaller {
         addValidationResult(passed, failed, "proot + loaders", prootOk);
 
         // 6. Box64 stack: binary + transparent on-disk wrapping layer + x86_64 glibc.
-        // The wrapping layer (termdeb-wrap64 + ARM64 launcher) replaces the old global
+        // The wrapping layer (termub-wrap64 + ARM64 launcher) replaces the old global
         // LD_PRELOAD interposer: it covers every exec path (execve/execvp/posix_spawn/
         // JDK jspawnhelper) without ever preloading into native ARM64 processes.
         boolean box64Ok = hasRootfs &&
             isExecutableFile(new File(filesDir, "usr/bin/box64")) &&
-            new File(debianRoot, "usr/local/bin/termdeb-wrap64").isFile() &&
-            new File(debianRoot, "usr/local/libexec/termdeb-x86_64-launcher").isFile() &&
-            new File(debianRoot, "usr/local/libexec/termdeb-scan64").isFile() &&
-            new File(debianRoot, "usr/local/libexec/termdeb-wrapd").isFile() &&
-            isExecutableFile(new File(filesDir, "usr/bin/termdeb-wrapd")) &&
-            new File(debianRoot, "usr/lib/x86_64-linux-gnu/libc.so.6").isFile() &&
-            new File(debianRoot, "lib64/ld-linux-x86-64.so.2").exists();
+            new File(ubuntuRoot, "usr/local/bin/termub-wrap64").isFile() &&
+            new File(ubuntuRoot, "usr/local/libexec/termub-x86_64-launcher").isFile() &&
+            new File(ubuntuRoot, "usr/local/libexec/termub-scan64").isFile() &&
+            new File(ubuntuRoot, "usr/local/libexec/termub-wrapd").isFile() &&
+            isExecutableFile(new File(filesDir, "usr/bin/termub-wrapd")) &&
+            new File(ubuntuRoot, "usr/lib/x86_64-linux-gnu/libc.so.6").isFile() &&
+            new File(ubuntuRoot, "lib64/ld-linux-x86-64.so.2").exists();
         addValidationResult(passed, failed, "Box64 stack (binary + wrap64 layer + wrapd watcher + x86_64 glibc)", box64Ok);
 
         // 7. Guest core tools
         boolean guestToolsOk = hasRootfs &&
-            new File(debianRoot, "bin/bash").exists() &&
-            new File(debianRoot, "usr/bin/env").exists() &&
-            new File(debianRoot, "usr/bin/apt-get").exists();
+            new File(ubuntuRoot, "bin/bash").exists() &&
+            new File(ubuntuRoot, "usr/bin/env").exists() &&
+            new File(ubuntuRoot, "usr/bin/apt-get").exists();
         addValidationResult(passed, failed, "guest core tools (bash, env, apt-get)", guestToolsOk);
 
         // 8. Launch scripts
         boolean scriptsOk =
-            isExecutableFile(new File(filesDir, "usr/bin/termdeb-debian")) &&
-            isExecutableFile(new File(filesDir, "usr/bin/termdeb-shell-wrapper")) &&
-            isExecutableFile(new File(filesDir, "usr/bin/termdeb-native")) &&
-            isExecutableFile(new File(filesDir, "usr/bin/termdeb-syscheck")) &&
-            isExecutableFile(new File(filesDir, "usr/bin/termdeb-provision"));
-        addValidationResult(passed, failed, "TermDeb launch scripts", scriptsOk);
+            isExecutableFile(new File(filesDir, "usr/bin/termub-ubuntu")) &&
+            isExecutableFile(new File(filesDir, "usr/bin/termub-shell-wrapper")) &&
+            isExecutableFile(new File(filesDir, "usr/bin/termub-native")) &&
+            isExecutableFile(new File(filesDir, "usr/bin/termub-syscheck")) &&
+            isExecutableFile(new File(filesDir, "usr/bin/termub-provision"));
+        addValidationResult(passed, failed, "TermUB launch scripts", scriptsOk);
 
         // 9. Writable /tmp inside the guest (a proper Linux userspace needs it)
         boolean tmpWritable = false;
         if (hasRootfs) {
-            File probe = new File(debianRoot, "tmp/.termdeb-write-probe");
+            File probe = new File(ubuntuRoot, "tmp/.termub-write-probe");
             try {
                 java.io.FileWriter w = new java.io.FileWriter(probe);
                 w.write("ok");
@@ -2073,7 +2073,7 @@ public final class TermuxInstaller {
         addValidationResult(passed, failed, "guest /tmp writable", tmpWritable);
 
         boolean ok = failed.isEmpty();
-        Logger.logInfo(LOG_TAG, "--- TermDeb runtime validation " + (ok ? "PASSED" : "FAILED") + " ---");
+        Logger.logInfo(LOG_TAG, "--- TermUB runtime validation " + (ok ? "PASSED" : "FAILED") + " ---");
         for (String s : passed) Logger.logInfo(LOG_TAG, "  [PASS] " + s);
         for (String s : failed) Logger.logError(LOG_TAG, "  [FAIL] " + s);
         return ok;
@@ -2089,60 +2089,60 @@ public final class TermuxInstaller {
 
     /** Write the marker that declares the runtime installed and validated. */
     private static void writeReadyMarker(File filesDir) throws Exception {
-        File marker = new File(filesDir, ".termdeb-runtime-ready");
+        File marker = new File(filesDir, ".termub-runtime-ready");
         java.io.FileWriter writer = new java.io.FileWriter(marker);
-        writer.write("TermDeb runtime installed and validated at " + new java.util.Date().toString() + "\n");
+        writer.write("TermUB runtime installed and validated at " + new java.util.Date().toString() + "\n");
         writer.close();
         Logger.logInfo(LOG_TAG, "Ready marker written: " + marker.getAbsolutePath());
     }
 
     /**
-     * Install TermDeb shell scripts into $PREFIX/bin/.
+     * Install TermUB shell scripts into $PREFIX/bin/.
      *
      * These scripts provide:
-     * - termdeb-debian: Main entry point that launches Debian via proot-distro
-     * - termdeb-host: Escape command to exit Debian and return to native TermDeb shell
-     * - termdeb-shell-wrapper: Default login shell that routes to Debian automatically
+     * - termub-ubuntu: Main entry point that launches Ubuntu via proot-distro
+     * - termub-host: Escape command to exit Ubuntu and return to native TermUB shell
+     * - termub-shell-wrapper: Default login shell that routes to Ubuntu automatically
      *
-     * The termdeb-shell-wrapper is placed at $PREFIX/bin/termdeb-shell-wrapper and
+     * The termub-shell-wrapper is placed at $PREFIX/bin/termub-shell-wrapper and
      * is prioritized in the login shell selection, so new terminal sessions automatically
-     * enter the Debian ARM64 environment.
+     * enter the Ubuntu ARM64 environment.
      *
-     * To access the native TermDeb shell, users can:
-     * - Run 'termdeb-host' from inside Debian
+     * To access the native TermUB shell, users can:
+     * - Run 'termub-host' from inside Ubuntu
      * - Use failsafe mode
      */
-    private static void installTermDebShellScripts(Context context, File filesDir) throws Exception {
+    private static void installTermUBShellScripts(Context context, File filesDir) throws Exception {
         File binDir = new File(filesDir, "usr/bin");
         binDir.mkdirs();
 
-        // Install termdeb-debian (main Debian entry point)
+        // Install termub-ubuntu (main Ubuntu entry point)
         // NOTE: the shebang must be the absolute path to the fork's bash, since /bin/bash
         // does not exist in the Android root filesystem.
         String shebang = "#!" + filesDir.getAbsolutePath() + "/usr/bin/bash\n";
-        String debianScript = shebang +
-            "# termdeb-debian - Enter Debian Linux (full userspace)\n" +
-            "# Copyright (c) TermDeb Contributors - MIT License\n\n" +
-            TERMDEB_PATHS + "\n" +
-            "# Already inside the Debian guest (proot or native chroot)? Run a shell.\n" +
+        String ubuntuScript = shebang +
+            "# termub-ubuntu - Enter Ubuntu Linux (full userspace)\n" +
+            "# Copyright (c) TermUB Contributors - MIT License\n\n" +
+            TERMUB_PATHS + "\n" +
+            "# Already inside the Ubuntu guest (proot or native chroot)? Run a shell.\n" +
             "if [ -f /etc/os-release ] && [ \"$(id -u 2>/dev/null)\" = \"0\" ]; then\n" +
             "  exec /bin/bash --login\n" +
             "fi\n\n" +
-            "# Check if Debian rootfs exists\n" +
-            "if [ ! -d \"${TERMDEB_UROOT}\" ] || [ ! -f \"${TERMDEB_UROOT}/etc/os-release\" ]; then\n" +
-            "  echo \"TermDeb: Debian rootfs not found at ${TERMDEB_UROOT}\"\n" +
-            "  echo \"TermDeb: Falling back to native TermDeb shell.\"\n" +
-            "  exec \"${TERMDEB_PREFIX}/bin/bash\" --login\n" +
+            "# Check if Ubuntu rootfs exists\n" +
+            "if [ ! -d \"${TERMUB_UROOT}\" ] || [ ! -f \"${TERMUB_UROOT}/etc/os-release\" ]; then\n" +
+            "  echo \"TermUB: Ubuntu rootfs not found at ${TERMUB_UROOT}\"\n" +
+            "  echo \"TermUB: Falling back to native TermUB shell.\"\n" +
+            "  exec \"${TERMUB_PREFIX}/bin/bash\" --login\n" +
             "fi\n\n" +
             "# First-start provisioning: install systemd, dbus, ca-certificates and locales\n" +
-            "# into the guest so the environment is a complete Debian userspace. Idempotent\n" +
-            "# and resumable - termdeb-provision writes /etc/termdeb-provisioned in the guest\n" +
+            "# into the guest so the environment is a complete Ubuntu userspace. Idempotent\n" +
+            "# and resumable - termub-provision writes /etc/termub-provisioned in the guest\n" +
             "# on success and is retried on the next session start until then. Skip with\n" +
-            "# TERMDEB_SKIP_PROVISION=1.\n" +
-            "if [ \"${TERMDEB_SKIP_PROVISION:-0}\" != \"1\" ] && [ ! -f \"${TERMDEB_UROOT}/etc/termdeb-provisioned\" ]; then\n" +
-            "  echo \"TermDeb: Provisioning Debian userspace (systemd, dbus, ca-certificates)...\"\n" +
-            "  if [ -x \"${TERMDEB_PREFIX}/bin/termdeb-provision\" ]; then\n" +
-            "    \"${TERMDEB_PREFIX}/bin/termdeb-provision\"\n" +
+            "# TERMUB_SKIP_PROVISION=1.\n" +
+            "if [ \"${TERMUB_SKIP_PROVISION:-0}\" != \"1\" ] && [ ! -f \"${TERMUB_UROOT}/etc/termub-provisioned\" ]; then\n" +
+            "  echo \"TermUB: Provisioning Ubuntu userspace (systemd, dbus, ca-certificates)...\"\n" +
+            "  if [ -x \"${TERMUB_PREFIX}/bin/termub-provision\" ]; then\n" +
+            "    \"${TERMUB_PREFIX}/bin/termub-provision\"\n" +
             "  fi\n" +
             "fi\n\n" +
             "# Export Box64 configuration\n" +
@@ -2155,43 +2155,43 @@ public final class TermuxInstaller {
             "export BOX64_ENV=0\n" +
             "export BOX64_NOBANNER=0\n\n" +
             "# Native mode (systemd as PID 1) needs real root plus kernel features.\n" +
-            "# termdeb-native performs the capability checks, mounts and chroot+systemd\n" +
+            "# termub-native performs the capability checks, mounts and chroot+systemd\n" +
             "# launch; it exits non-zero with diagnostics when the Android kernel cannot\n" +
             "# support it, and we fall back to proot mode.\n" +
-            TERMDEB_HAS_ROOT_FN + "\n" +
-            "if termdeb_has_root; then\n" +
-            "  if [ -x \"${TERMDEB_PREFIX}/bin/termdeb-native\" ]; then\n" +
-            "    \"${TERMDEB_PREFIX}/bin/termdeb-native\"\n" +
+            TERMUB_HAS_ROOT_FN + "\n" +
+            "if termub_has_root; then\n" +
+            "  if [ -x \"${TERMUB_PREFIX}/bin/termub-native\" ]; then\n" +
+            "    \"${TERMUB_PREFIX}/bin/termub-native\"\n" +
             "    native_status=\"$?\"\n" +
-            "    if [ \"${TERMDEB_FORCE_NATIVE:-0}\" = \"1\" ]; then\n" +
+            "    if [ \"${TERMUB_FORCE_NATIVE:-0}\" = \"1\" ]; then\n" +
             "      exit \"$native_status\"\n" +
             "    fi\n" +
             "    if [ \"$native_status\" -ne 0 ]; then\n" +
-            "      echo \"TermDeb: native (systemd) launch unavailable, falling back to proot mode.\"\n" +
-            "      echo \"TermDeb: run 'termdeb-syscheck' for systemd/kernel diagnostics.\"\n" +
+            "      echo \"TermUB: native (systemd) launch unavailable, falling back to proot mode.\"\n" +
+            "      echo \"TermUB: run 'termub-syscheck' for systemd/kernel diagnostics.\"\n" +
             "    fi\n" +
             "  fi\n" +
             "fi\n\n" +
-            "# Discover the Android SDK wherever it lives: termdeb-wrap64 locates it\n" +
+            "# Discover the Android SDK wherever it lives: termub-wrap64 locates it\n" +
             "# regardless of the folder's name or location (env vars, any directory\n" +
             "# containing build-tools, local.properties sdk.dir, /sdcard) - see\n" +
-            "# termdeb-wrap64 --print-sdk-roots. The roots are handed to the watcher\n" +
+            "# termub-wrap64 --print-sdk-roots. The roots are handed to the watcher\n" +
             "# below so a freshly placed SDK gets real-time inotify coverage, not\n" +
             "# just the periodic sweep.\n" +
-            "TERMDEB_SDK_ROOTS=\"\"\n" +
-            "if [ -x \"${TERMDEB_PREFIX}/bin/termdeb-wrap64\" ]; then\n" +
-            "  TERMDEB_SDK_ROOTS=$(\"${TERMDEB_PREFIX}/bin/termdeb-wrap64\" --print-sdk-roots 2>/dev/null | tr '\\n' ' ')\n" +
+            "TERMUB_SDK_ROOTS=\"\"\n" +
+            "if [ -x \"${TERMUB_PREFIX}/bin/termub-wrap64\" ]; then\n" +
+            "  TERMUB_SDK_ROOTS=$(\"${TERMUB_PREFIX}/bin/termub-wrap64\" --print-sdk-roots 2>/dev/null | tr '\\n' ' ')\n" +
             "fi\n\n" +
             "# Refresh the transparent Box64 layer (on the HOST, no proot/ptrace overhead):\n" +
             "# wrap any x86_64 ELF executables under the home tree, /usr/local, /usr/bin,\n" +
             "# the Gradle cache and the discovered SDK roots with ARM64 launchers so they\n" +
             "# run through box64 - including as subprocesses of native ARM64 parents\n" +
             "# (Gradle/JDK aapt2). Runs before the guest starts, so the environment is\n" +
-            "# always up to date on entry. (termdeb-wrap64 rediscovers the SDK itself.)\n" +
-            "if [ -x \"${TERMDEB_PREFIX}/bin/termdeb-wrap64\" ] && [ -f \"${TERMDEB_UROOT}/etc/os-release\" ]; then\n" +
-            "  \"${TERMDEB_PREFIX}/bin/termdeb-wrap64\" >/dev/null 2>&1 || true\n" +
+            "# always up to date on entry. (termub-wrap64 rediscovers the SDK itself.)\n" +
+            "if [ -x \"${TERMUB_PREFIX}/bin/termub-wrap64\" ] && [ -f \"${TERMUB_UROOT}/etc/os-release\" ]; then\n" +
+            "  \"${TERMUB_PREFIX}/bin/termub-wrap64\" >/dev/null 2>&1 || true\n" +
             "fi\n\n" +
-            "# Continuous Box64 wrap watcher (termdeb-wrapd): keeps the transparent\n" +
+            "# Continuous Box64 wrap watcher (termub-wrapd): keeps the transparent\n" +
             "# layer up to date while the session runs. Gradle/AGP re-extracts\n" +
             "# x86_64 tools (aapt2, zipalign) into fresh\n" +
             "# ~/.gradle/caches/<ver>/transforms directories during a build - the\n" +
@@ -2200,37 +2200,37 @@ public final class TermuxInstaller {
             "# BEFORE the ARM64 JVM can spawn it, plus a periodic full sweep.\n" +
             "# Discovered SDK roots are passed as CLI args so they are watched in\n" +
             "# real time too (any name, any location). Single-instance (flock),\n" +
-            "# backgrounded, logs to the TermDeb tmp dir.\n" +
-            "if [ -x \"${TERMDEB_PREFIX}/bin/termdeb-wrapd\" ] && [ -f \"${TERMDEB_UROOT}/etc/os-release\" ]; then\n" +
+            "# backgrounded, logs to the TermUB tmp dir.\n" +
+            "if [ -x \"${TERMUB_PREFIX}/bin/termub-wrapd\" ] && [ -f \"${TERMUB_UROOT}/etc/os-release\" ]; then\n" +
             "  # shellcheck disable=SC2086  # intentional word-splitting of SDK root list\n" +
-            "  nohup \"${TERMDEB_PREFIX}/bin/termdeb-wrapd\" ${TERMDEB_SDK_ROOTS} \\\n" +
-            "    >\"${TERMDEB_PREFIX}/tmp/termdeb-wrapd.log\" 2>&1 &\n" +
+            "  nohup \"${TERMUB_PREFIX}/bin/termub-wrapd\" ${TERMUB_SDK_ROOTS} \\\n" +
+            "    >\"${TERMUB_PREFIX}/tmp/termub-wrapd.log\" 2>&1 &\n" +
             "  wrapd_pid=$!\n" +
             "  # Detach from the watcher: if it dies, don't kill the session.\n" +
             "  disown $wrapd_pid 2>/dev/null || true\n" +
             "fi\n\n" +
             "# Create bind sources\n" +
-            "mkdir -p \"${TERMDEB_HOME}/storage\" \"${TERMDEB_PREFIX}/tmp\" \"${TERMDEB_PREFIX}/tmp/shm\"\n" +
+            "mkdir -p \"${TERMUB_HOME}/storage\" \"${TERMUB_PREFIX}/tmp\" \"${TERMUB_PREFIX}/tmp/shm\"\n" +
             "# Source user ~/.bashrc at shell startup. The guest runs bash as a\n" +
             "# login shell, which reads ~/.profile (not ~/.bashrc) - and /root\n" +
-            "# inside the guest is bind-mounted from ${TERMDEB_HOME}, which has no\n" +
+            "# inside the guest is bind-mounted from ${TERMUB_HOME}, which has no\n" +
             "# .profile. If the user placed config in .bashrc it silently never ran.\n" +
-            "# Create a .profile that sources .bashrc (Debian's default), but only\n" +
+            "# Create a .profile that sources .bashrc (Ubuntu's default), but only\n" +
             "# if the user has not provided their own .profile/.bash_profile.\n" +
-            "if [ -f \"${TERMDEB_HOME}/.bashrc\" ] && \\\n" +
-            "   [ ! -f \"${TERMDEB_HOME}/.profile\" ] && \\\n" +
-            "   [ ! -f \"${TERMDEB_HOME}/.bash_profile\" ]; then\n" +
-            "    cat > \"${TERMDEB_HOME}/.profile\" <<'TERMDEB_PROFILE_EOF'\n" +
-            "# ~/.profile: executed by login shells. Source ~/.bashrc (Debian default).\n" +
+            "if [ -f \"${TERMUB_HOME}/.bashrc\" ] && \\\n" +
+            "   [ ! -f \"${TERMUB_HOME}/.profile\" ] && \\\n" +
+            "   [ ! -f \"${TERMUB_HOME}/.bash_profile\" ]; then\n" +
+            "    cat > \"${TERMUB_HOME}/.profile\" <<'TERMUB_PROFILE_EOF'\n" +
+            "# ~/.profile: executed by login shells. Source ~/.bashrc (Ubuntu default).\n" +
             "if [ -n \"$BASH_VERSION\" ] && [ -f \"$HOME/.bashrc\" ]; then\n" +
             "    . \"$HOME/.bashrc\"\n" +
             "fi\n" +
-            "TERMDEB_PROFILE_EOF\n" +
+            "TERMUB_PROFILE_EOF\n" +
             "fi\n\n" +
             "# Keep proot temporary files in this app's writable sandbox; the bundled\n" +
             "# proot default points at the upstream com.termux package path.\n" +
-            "export PROOT_TMP_DIR=\"${TERMDEB_PREFIX}/tmp\"\n\n" +
-            "# Launch Debian with the bundled proot binary (no root required). proot-distro\n" +
+            "export PROOT_TMP_DIR=\"${TERMUB_PREFIX}/tmp\"\n\n" +
+            "# Launch Ubuntu with the bundled proot binary (no root required). proot-distro\n" +
             "# is also bundled, but it is a Python program and the Termux bootstrap ships no\n" +
             "# python3, so it cannot be used here - proot is the launch path.\n" +
             "# The upstream Termux proot launch script can fail on non-TMUX installs when\n" +
@@ -2238,90 +2238,90 @@ public final class TermuxInstaller {
             "# paths), yielding a cryptic \"/bin/bash: No such file or directory\" (exit 127).\n" +
             "# If proot is missing or unusable, show a clear error and drop to the native shell.\n" +
             "if [ ! -x \"${PROOT}\" ]; then\n" +
-            "  echo \"TermDeb: proot binary not found at ${PROOT}\"\n" +
-            "  echo \"TermDeb: The Debian environment cannot start without it.\"\n" +
-            "  echo \"TermDeb: Reinstall TermDeb, or run 'termdeb-syscheck' for diagnostics.\"\n" +
-            "  echo \"TermDeb: Falling back to the native TermDeb shell (Debian features unavailable).\"\n" +
-            "  exec \"${TERMDEB_PREFIX}/bin/bash\" --login\n" +
+            "  echo \"TermUB: proot binary not found at ${PROOT}\"\n" +
+            "  echo \"TermUB: The Ubuntu environment cannot start without it.\"\n" +
+            "  echo \"TermUB: Reinstall TermUB, or run 'termub-syscheck' for diagnostics.\"\n" +
+            "  echo \"TermUB: Falling back to the native TermUB shell (Ubuntu features unavailable).\"\n" +
+            "  exec \"${TERMUB_PREFIX}/bin/bash\" --login\n" +
             "fi\n\n" +
             "# Check if proot actually runs (some Android versions block it)\n" +
             "if ! \"${PROOT}\" --help >/dev/null 2>&1; then\n" +
-            "  echo \"TermDeb: proot at ${PROOT} is present but not runnable (blocked by Android?).\"\n" +
-            "  echo \"TermDeb: Falling back to the native TermDeb shell (Debian features unavailable).\"\n" +
-            "  exec \"${TERMDEB_PREFIX}/bin/bash\" --login\n" +
+            "  echo \"TermUB: proot at ${PROOT} is present but not runnable (blocked by Android?).\"\n" +
+            "  echo \"TermUB: Falling back to the native TermUB shell (Ubuntu features unavailable).\"\n" +
+            "  exec \"${TERMUB_PREFIX}/bin/bash\" --login\n" +
             "fi\n\n" +
-            "# Launch Debian via proot (no root required): complete Linux userspace with\n" +
+            "# Launch Ubuntu via proot (no root required): complete Linux userspace with\n" +
             "# /proc, /sys, /dev, /dev/pts, tmpfs-style /dev/shm, /run, /sdcard, storage,\n" +
             "# DNS and Box64 all bound in.\n" +
             "exec \"${PROOT}\" \\\n" +
             "  --link2symlink --kill-on-exit --root-id --cwd=/root \\\n" +
             "  -b /dev -b /proc -b /sys \\\n" +
-            "  -b \"${TERMDEB_HOME}:/root\" \\\n" +
-            "  -b \"${TERMDEB_HOME}/storage:/mnt/storage\" \\\n" +
+            "  -b \"${TERMUB_HOME}:/root\" \\\n" +
+            "  -b \"${TERMUB_HOME}/storage:/mnt/storage\" \\\n" +
             "  -b \"/storage/emulated/0:/sdcard\" \\\n" +
-            "  -b \"${TERMDEB_PREFIX}/tmp:/tmp\" \\\n" +
-            "  -b \"${TERMDEB_PREFIX}/tmp/shm:/dev/shm\" \\\n" +
+            "  -b \"${TERMUB_PREFIX}/tmp:/tmp\" \\\n" +
+            "  -b \"${TERMUB_PREFIX}/tmp/shm:/dev/shm\" \\\n" +
             "  -b \"${BOX64}:/usr/local/bin/box64\" \\\n" +
             // Bind the host resolv.conf into the guest so DNS keeps working inside
-            // Debian. The guest rootfs ships an empty /etc/resolv.conf; without
+            // Ubuntu. The guest rootfs ships an empty /etc/resolv.conf; without
             // real nameservers every name lookup fails and the terminal appears
             // to have no network at all. Binding (instead of only writing the file
             // once at install time) keeps DNS correct across network/VPN changes.
-            "  -b \"${TERMDEB_PREFIX}/etc/resolv.conf:/etc/resolv.conf\" \\\n" +
-            "  -r \"${TERMDEB_UROOT}\" \\\n" +
+            "  -b \"${TERMUB_PREFIX}/etc/resolv.conf:/etc/resolv.conf\" \\\n" +
+            "  -r \"${TERMUB_UROOT}\" \\\n" +
             "  /usr/bin/env -i HOME=/root USER=root TERM=\"${TERM:-xterm-256color}\" \\\n" +
             "  LANG=en_US.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \\\n" +
             "  BOX64_LD_LIBRARY_PATH=/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib64:/usr/lib64 \\\n" +
             "  BOX64_DYNAREC=1 BOX64_DYNAREC_BIGBLOCK=1 BOX64_DYNAREC_SAFEFLAGS=1 \\\n" +
             "  /bin/bash --login\n";
 
-        writeScriptToFile(new File(binDir, "termdeb-debian"), debianScript);
+        writeScriptToFile(new File(binDir, "termub-ubuntu"), ubuntuScript);
 
-        // Install termdeb-native (real chroot + systemd as PID 1, requires root)
+        // Install termub-native (real chroot + systemd as PID 1, requires root)
         String nativeScript = shebang +
-            "# termdeb-native - Launch Debian as a real chroot with systemd as PID 1.\n" +
-            "# Copyright (c) TermDeb Contributors - MIT License\n\n" +
-            "# Only possible when TermDeb has real root (su) AND the Android kernel\n" +
+            "# termub-native - Launch Ubuntu as a real chroot with systemd as PID 1.\n" +
+            "# Copyright (c) TermUB Contributors - MIT License\n\n" +
+            "# Only possible when TermUB has real root (su) AND the Android kernel\n" +
             "# exposes the features systemd needs: mountable /proc /sys /dev, a cgroup\n" +
             "# filesystem, and PID namespaces (unshare). When any piece is missing this\n" +
-            "# prints a diagnostic and exits non-zero so termdeb-debian falls back to\n" +
+            "# prints a diagnostic and exits non-zero so termub-ubuntu falls back to\n" +
             "# proot mode.\n\n" +
-            TERMDEB_PATHS + "\n" +
-            TERMDEB_HAS_ROOT_FN + "\n" +
+            TERMUB_PATHS + "\n" +
+            TERMUB_HAS_ROOT_FN + "\n" +
             "# Re-exec as root when possible (Magisk/KernelSU su).\n" +
             "if [ \"$(id -u)\" != \"0\" ]; then\n" +
-            "  if termdeb_has_root; then\n" +
+            "  if termub_has_root; then\n" +
             "    for p in /system/bin/su /system/xbin/su /sbin/su /vendor/bin/su; do\n" +
             "      if [ -x \"$p\" ]; then\n" +
-            "        exec \"$p\" -c \"PREFIX='${TERMDEB_PREFIX}' HOME='${TERMDEB_HOME}' TERM='${TERM:-xterm-256color}' '$0' '$@'\"\n" +
+            "        exec \"$p\" -c \"PREFIX='${TERMUB_PREFIX}' HOME='${TERMUB_HOME}' TERM='${TERM:-xterm-256color}' '$0' '$@'\"\n" +
             "      fi\n" +
             "    done\n" +
             "  fi\n" +
-            "  echo \"termdeb-native: root access required but no Android su was found.\"\n" +
-            "  echo \"termdeb-native: systemd needs real root; TermDeb will use proot mode instead.\"\n" +
+            "  echo \"termub-native: root access required but no Android su was found.\"\n" +
+            "  echo \"termub-native: systemd needs real root; TermUB will use proot mode instead.\"\n" +
             "  exit 1\n" +
             "fi\n\n" +
             "# ---- Kernel feature diagnostics (each failure explains why systemd cannot run) ----\n" +
-            "if [ ! -d \"${TERMDEB_UROOT}\" ] || [ ! -f \"${TERMDEB_UROOT}/etc/os-release\" ]; then\n" +
-            "  echo \"termdeb-native: Debian rootfs missing at ${TERMDEB_UROOT}\"\n" +
+            "if [ ! -d \"${TERMUB_UROOT}\" ] || [ ! -f \"${TERMUB_UROOT}/etc/os-release\" ]; then\n" +
+            "  echo \"termub-native: Ubuntu rootfs missing at ${TERMUB_UROOT}\"\n" +
             "  exit 1\n" +
             "fi\n\n" +
             "if [ ! -d /sys/fs/cgroup ]; then\n" +
-            "  echo \"termdeb-native: /sys/fs/cgroup not present - kernel cgroups unavailable.\"\n" +
+            "  echo \"termub-native: /sys/fs/cgroup not present - kernel cgroups unavailable.\"\n" +
             "  exit 1\n" +
             "fi\n\n" +
             "if ! unshare --pid --fork true 2>/dev/null; then\n" +
-            "  echo \"termdeb-native: PID namespace creation (unshare) not permitted by this kernel.\"\n" +
-            "  echo \"termdeb-native: systemd must be PID 1 in its own namespace; it cannot run otherwise.\"\n" +
+            "  echo \"termub-native: PID namespace creation (unshare) not permitted by this kernel.\"\n" +
+            "  echo \"termub-native: systemd must be PID 1 in its own namespace; it cannot run otherwise.\"\n" +
             "  exit 1\n" +
             "fi\n\n" +
             "# ---- Mount the guest filesystems (idempotent, real mounts - requires root) ----\n" +
-            "UROOT=\"${TERMDEB_UROOT}\"\n" +
+            "UROOT=\"${TERMUB_UROOT}\"\n" +
             "mount_guest() {\n" +
             "  local spec=\"$1\" target=\"$2\"\n" +
             "  [ -e \"$target\" ] || mkdir -p \"$target\"\n" +
             "  mountpoint -q \"$target\" 2>/dev/null && return 0\n" +
-            "  mount $spec \"$target\" 2>/dev/null || { echo \"termdeb-native: failed to mount $spec on $target\"; return 1; }\n" +
+            "  mount $spec \"$target\" 2>/dev/null || { echo \"termub-native: failed to mount $spec on $target\"; return 1; }\n" +
             "}\n" +
             "mount_guest -t proc proc \"${UROOT}/proc\" || exit 1\n" +
             "mount_guest -t sysfs sysfs \"${UROOT}/sys\" || exit 1\n" +
@@ -2330,7 +2330,7 @@ public final class TermuxInstaller {
             "mount_guest -t tmpfs tmpfs \"${UROOT}/dev/shm\" || true\n" +
             "mount_guest -t tmpfs tmpfs \"${UROOT}/run\" || true\n" +
             "mount_guest --bind /storage/emulated/0 \"${UROOT}/sdcard\" || true\n" +
-            "mount_guest --bind \"${TERMDEB_PREFIX}/etc/resolv.conf\" \"${UROOT}/etc/resolv.conf\" || true\n" +
+            "mount_guest --bind \"${TERMUB_PREFIX}/etc/resolv.conf\" \"${UROOT}/etc/resolv.conf\" || true\n" +
             "mount_guest --bind \"${BOX64}\" \"${UROOT}/usr/local/bin/box64\" || true\n" +
             "# cgroup v2 preferred, else bind the existing v1 hierarchy\n" +
             "if [ -f /sys/fs/cgroup/cgroup.controllers ]; then\n" +
@@ -2340,7 +2340,7 @@ public final class TermuxInstaller {
             "fi\n\n" +
             "# ---- Launch systemd as PID 1 inside a new PID+mount namespace ----\n" +
             "if [ -x \"${UROOT}/usr/lib/systemd/systemd\" ]; then\n" +
-            "  echo \"TermDeb: starting systemd as PID 1 (native mode)...\"\n" +
+            "  echo \"TermUB: starting systemd as PID 1 (native mode)...\"\n" +
             "  mkdir -p \"${UROOT}/run\" \"${UROOT}/run/lock\"\n" +
             "  # --mount-proc needs util-linux unshare; toybox unshare lacks it. systemd\n" +
             "  # mounts /proc itself when running as PID 1 in a container.\n" +
@@ -2353,91 +2353,91 @@ public final class TermuxInstaller {
             "  fi\n" +
             "fi\n\n" +
             "# systemd not installed yet (provisioning pending): plain chroot shell.\n" +
-            "echo \"TermDeb: systemd not found in the guest (run 'termdeb-debian' to provision).\"\n" +
-            "echo \"TermDeb: starting Debian in a plain chroot shell.\"\n" +
+            "echo \"TermUB: systemd not found in the guest (run 'termub-ubuntu' to provision).\"\n" +
+            "echo \"TermUB: starting Ubuntu in a plain chroot shell.\"\n" +
             "exec chroot \"${UROOT}\" /bin/bash --login\n";
 
-        writeScriptToFile(new File(binDir, "termdeb-native"), nativeScript);
+        writeScriptToFile(new File(binDir, "termub-native"), nativeScript);
 
-        // Install termdeb-syscheck (runtime + systemd capability diagnostics)
-        writeScriptToFile(new File(binDir, "termdeb-syscheck"), shebang + TERMDEB_SYSCHECK_BODY);
+        // Install termub-syscheck (runtime + systemd capability diagnostics)
+        writeScriptToFile(new File(binDir, "termub-syscheck"), shebang + TERMUB_SYSCHECK_BODY);
 
-        // Install termdeb-provision (first-start Debian userspace provisioning)
-        writeScriptToFile(new File(binDir, "termdeb-provision"), shebang + TERMDEB_PROVISION_BODY);
+        // Install termub-provision (first-start Ubuntu userspace provisioning)
+        writeScriptToFile(new File(binDir, "termub-provision"), shebang + TERMUB_PROVISION_BODY);
 
-        // Install termdeb-wrap64 (transparent Box64 execution layer; the guest copy
+        // Install termub-wrap64 (transparent Box64 execution layer; the guest copy
         // in /usr/local/bin does the actual wrapping)
-        writeScriptToFile(new File(binDir, "termdeb-wrap64"), shebang + TERMDEB_WRAP64_BODY);
+        writeScriptToFile(new File(binDir, "termub-wrap64"), shebang + TERMUB_WRAP64_BODY);
 
-        // Install termdeb-host (escape to native TermDeb shell)
+        // Install termub-host (escape to native TermUB shell)
         //
-        // When run from inside the Debian proot guest it cannot exec a host binary
+        // When run from inside the Ubuntu proot guest it cannot exec a host binary
         // (proot ptrace-wraps the whole process tree, and the host paths do not
         // exist inside the fake root), so it writes a marker file into the bound
         // home (/root inside the guest == $HOME on the host) and exits. The login
-        // shell wrapper (termdeb-shell-wrapper) then picks up the marker and drops
-        // the user into the native TermDeb shell.
+        // shell wrapper (termub-shell-wrapper) then picks up the marker and drops
+        // the user into the native TermUB shell.
         String hostScript = shebang +
-            "# termdeb-host - Exit Debian to native TermDeb shell\n" +
-            "# Copyright (c) TermDeb Contributors - MIT License\n\n" +
+            "# termub-host - Exit Ubuntu to native TermUB shell\n" +
+            "# Copyright (c) TermUB Contributors - MIT License\n\n" +
             "if [ \"${1:-}\" = \"help\" ] || [ \"${1:-}\" = \"--help\" ] || [ \"${1:-}\" = \"-h\" ]; then\n" +
-            "  echo \"termdeb-host - Exit Debian to native TermDeb shell\"\n" +
+            "  echo \"termub-host - Exit Ubuntu to native TermUB shell\"\n" +
             "  echo \"\"\n" +
-            "  echo \"Usage: termdeb-host\"\n" +
-            "  echo \"  termdeb-host    Exit Debian and return to TermDeb shell\"\n" +
+            "  echo \"Usage: termub-host\"\n" +
+            "  echo \"  termub-host    Exit Ubuntu and return to TermUB shell\"\n" +
             "  echo \"\"\n" +
-            "  echo \"From the native TermDeb shell, re-enter Debian with: termdeb-debian\"\n" +
+            "  echo \"From the native TermUB shell, re-enter Ubuntu with: termub-ubuntu\"\n" +
             "  exit 0\n" +
             "fi\n\n" +
-            "TERMDEB_PREFIX=\"${PREFIX:-/data/data/com.qali.termdeb/files/usr}\"\n" +
-            "TERMDEB_APP_DIR=\"${TERMDEB_PREFIX%/files/usr}\"\n" +
-            "TERMDEB_HOME=\"${TERMDEB_APP_DIR}/files/home\"\n\n" +
-            "# Inside the Debian proot guest: uid is 0 and /etc/os-release is the guest's.\n" +
+            "TERMUB_PREFIX=\"${PREFIX:-/data/data/com.qali.termub/files/usr}\"\n" +
+            "TERMUB_APP_DIR=\"${TERMUB_PREFIX%/files/usr}\"\n" +
+            "TERMUB_HOME=\"${TERMUB_APP_DIR}/files/home\"\n\n" +
+            "# Inside the Ubuntu proot guest: uid is 0 and /etc/os-release is the guest's.\n" +
             "# Write the marker into the bound home (/root == host \\$HOME) and exit.\n" +
             "if [ -f /etc/os-release ] && [ \"$(id -u 2>/dev/null)\" = \"0\" ]; then\n" +
-            "  echo \"Exiting Debian...\"\n" +
-            "  if touch /root/.termdeb-host 2>/dev/null; then\n" +
+            "  echo \"Exiting Ubuntu...\"\n" +
+            "  if touch /root/.termub-host 2>/dev/null; then\n" +
             "    exit 0\n" +
             "  fi\n" +
             "fi\n\n" +
-            "# Not inside proot (or marker failed): just start a regular TermDeb shell.\n" +
-            "exec \"${TERMDEB_PREFIX}/bin/bash\" --login\n";
+            "# Not inside proot (or marker failed): just start a regular TermUB shell.\n" +
+            "exec \"${TERMUB_PREFIX}/bin/bash\" --login\n";
 
-        writeScriptToFile(new File(binDir, "termdeb-host"), hostScript);
+        writeScriptToFile(new File(binDir, "termub-host"), hostScript);
 
-        // Install termdeb-storage (grant Android storage access)
+        // Install termub-storage (grant Android storage access)
         String storageScript = shebang +
-            "# termdeb-storage - Grant Android storage access to TermDeb\n" +
-            "# Copyright (c) TermDeb Contributors - MIT License\n\n" +
+            "# termub-storage - Grant Android storage access to TermUB\n" +
+            "# Copyright (c) TermUB Contributors - MIT License\n\n" +
             "if [ \"${1:-}\" = \"help\" ] || [ \"${1:-}\" = \"--help\" ] || [ \"${1:-}\" = \"-h\" ]; then\n" +
-            "  echo \"termdeb-storage - Grant Android storage access to TermDeb\"\n" +
+            "  echo \"termub-storage - Grant Android storage access to TermUB\"\n" +
             "  echo \"\"\n" +
-            "  echo \"Usage: termdeb-storage\"\n" +
-            "  echo \"  termdeb-storage    Ask TermDeb for the storage permission\"\n" +
+            "  echo \"Usage: termub-storage\"\n" +
+            "  echo \"  termub-storage    Ask TermUB for the storage permission\"\n" +
             "  echo \"\"\n" +
             "  echo \"Grant the permission dialog to access Android shared storage.\"\n" +
             "  echo \"Symlinks are then created at ~/storage (shared, downloads, dcim, ...).\"\n" +
-            "  echo \"Inside Debian, shared storage is mounted at /sdcard.\"\n" +
+            "  echo \"Inside Ubuntu, shared storage is mounted at /sdcard.\"\n" +
             "  exit 0\n" +
             "fi\n\n" +
-            "TERMDEB_PREFIX=\"${PREFIX:-/data/data/com.qali.termdeb/files/usr}\"\n" +
-            "TERMDEB_APP_DIR=\"${TERMDEB_PREFIX%/files/usr}\"\n" +
-            "TERMDEB_HOME=\"${TERMDEB_APP_DIR}/files/home\"\n\n" +
-            "# When run from inside Debian, delegate to the host shell: write the marker\n" +
-            "# that termdeb-shell-wrapper picks up when the proot session exits, then leave.\n" +
+            "TERMUB_PREFIX=\"${PREFIX:-/data/data/com.qali.termub/files/usr}\"\n" +
+            "TERMUB_APP_DIR=\"${TERMUB_PREFIX%/files/usr}\"\n" +
+            "TERMUB_HOME=\"${TERMUB_APP_DIR}/files/home\"\n\n" +
+            "# When run from inside Ubuntu, delegate to the host shell: write the marker\n" +
+            "# that termub-shell-wrapper picks up when the proot session exits, then leave.\n" +
             "if [ -f /etc/os-release ] && [ \"$(id -u 2>/dev/null)\" = \"0\" ]; then\n" +
-            "  if touch /root/.termdeb-storage 2>/dev/null; then\n" +
-            "    echo \"Requesting the storage permission from the TermDeb host shell...\"\n" +
-            "    echo \"Leaving Debian to show the permission dialog; return with 'termdeb-debian'.\"\n" +
+            "  if touch /root/.termub-storage 2>/dev/null; then\n" +
+            "    echo \"Requesting the storage permission from the TermUB host shell...\"\n" +
+            "    echo \"Leaving Ubuntu to show the permission dialog; return with 'termub-ubuntu'.\"\n" +
             "    exit 0\n" +
             "  fi\n" +
             "fi\n\n" +
             "echo \"Requesting Android storage permission...\"\n" +
-            "ACTION=\"com.qali.termdeb.app.request_storage_permissions\"\n\n" +
+            "ACTION=\"com.qali.termub.app.request_storage_permissions\"\n\n" +
             "status=1\n" +
             "# Preferred: go through the app's own am socket server (termux-am).\n" +
-            "if [ -x \"${TERMDEB_PREFIX}/bin/termux-am\" ] && [ \"${TERMUX_APP__AM_SOCKET_SERVER_ENABLED:-false}\" = \"true\" ]; then\n" +
-            "  if \"${TERMDEB_PREFIX}/bin/termux-am\" broadcast --action \"$ACTION\" >/dev/null 2>&1; then\n" +
+            "if [ -x \"${TERMUB_PREFIX}/bin/termux-am\" ] && [ \"${TERMUX_APP__AM_SOCKET_SERVER_ENABLED:-false}\" = \"true\" ]; then\n" +
+            "  if \"${TERMUB_PREFIX}/bin/termux-am\" broadcast --action \"$ACTION\" >/dev/null 2>&1; then\n" +
             "    status=0\n" +
             "  fi\n" +
             "fi\n\n" +
@@ -2448,210 +2448,210 @@ public final class TermuxInstaller {
             "  fi\n" +
             "fi\n\n" +
             "if [ \"$status\" != 0 ]; then\n" +
-            "  echo \"Failed to ask the TermDeb app for the storage permission.\"\n" +
-            "  echo \"Make sure the TermDeb terminal is open and visible, then try again.\"\n" +
+            "  echo \"Failed to ask the TermUB app for the storage permission.\"\n" +
+            "  echo \"Make sure the TermUB terminal is open and visible, then try again.\"\n" +
             "  exit 1\n" +
             "fi\n\n" +
-            "echo \"A permission dialog should appear in the TermDeb app. Grant it to\"\n" +
+            "echo \"A permission dialog should appear in the TermUB app. Grant it to\"\n" +
             "echo \"access Android shared storage. Symlinks are created automatically\"\n" +
-            "echo \"at: ${TERMDEB_HOME}/storage (shared, downloads, dcim, pictures, ...).\"\n" +
-            "echo \"Inside Debian, shared storage is mounted at /sdcard.\"\n";
+            "echo \"at: ${TERMUB_HOME}/storage (shared, downloads, dcim, pictures, ...).\"\n" +
+            "echo \"Inside Ubuntu, shared storage is mounted at /sdcard.\"\n";
 
-        writeScriptToFile(new File(binDir, "termdeb-storage"), storageScript);
+        writeScriptToFile(new File(binDir, "termub-storage"), storageScript);
 
-        // Install termdeb-shell-wrapper (default login shell that routes to Debian)
+        // Install termub-shell-wrapper (default login shell that routes to Ubuntu)
         //
-        // termdeb-debian is RUN (not exec'd) so that when the proot session ends
-        // (either by 'exit' or by the marker written by termdeb-host/termdeb-storage
+        // termub-ubuntu is RUN (not exec'd) so that when the proot session ends
+        // (either by 'exit' or by the marker written by termub-host/termub-storage
         // from inside the guest) the wrapper can act on it: drop into the native
-        // TermDeb shell when requested. A plain 'exit' from Debian still closes the
+        // TermUB shell when requested. A plain 'exit' from Ubuntu still closes the
         // session like before.
         String wrapperScript = shebang +
-            "# termdeb-shell-wrapper - Default login shell for TermDeb\n" +
-            "# Automatically enters Debian ARM64 environment\n" +
-            "# Copyright (c) TermDeb Contributors - MIT License\n\n" +
-            "export TERMDEB_DEFAULT_SESSION=\"debian\"\n" +
-            "export TERMDEB_HOST_SHELL=\"${PREFIX:-/data/data/com.qali.termdeb/files/usr}/bin/bash\"\n" +
-            "TERMDEB_PREFIX=\"${PREFIX:-/data/data/com.qali.termdeb/files/usr}\"\n" +
-            "TERMDEB_APP_DIR=\"${TERMDEB_PREFIX%/files/usr}\"\n" +
-            "TERMDEB_HOME=\"${TERMDEB_APP_DIR}/files/home\"\n\n" +
+            "# termub-shell-wrapper - Default login shell for TermUB\n" +
+            "# Automatically enters Ubuntu ARM64 environment\n" +
+            "# Copyright (c) TermUB Contributors - MIT License\n\n" +
+            "export TERMUB_DEFAULT_SESSION=\"ubuntu\"\n" +
+            "export TERMUB_HOST_SHELL=\"${PREFIX:-/data/data/com.qali.termub/files/usr}/bin/bash\"\n" +
+            "TERMUB_PREFIX=\"${PREFIX:-/data/data/com.qali.termub/files/usr}\"\n" +
+            "TERMUB_APP_DIR=\"${TERMUB_PREFIX%/files/usr}\"\n" +
+            "TERMUB_HOME=\"${TERMUB_APP_DIR}/files/home\"\n\n" +
             "# Shell startup: source the user's ~/.bashrc so aliases/functions/exports\n" +
             "# are applied every session. A login shell reads ~/.profile, not\n" +
-            "# ~/.bashrc - so, mirroring Debian's default, create a ~/.profile that\n" +
+            "# ~/.bashrc - so, mirroring Ubuntu's default, create a ~/.profile that\n" +
             "# sources it (only if the user has no .profile/.bash_profile of their own).\n" +
-            "if [ -f \"${TERMDEB_HOME}/.bashrc\" ] && \\\n" +
-            "   [ ! -f \"${TERMDEB_HOME}/.profile\" ] && \\\n" +
-            "   [ ! -f \"${TERMDEB_HOME}/.bash_profile\" ]; then\n" +
-            "    cat > \"${TERMDEB_HOME}/.profile\" <<'TERMDEB_PROFILE_EOF'\n" +
-            "# ~/.profile: executed by login shells. Source ~/.bashrc (Debian default).\n" +
+            "if [ -f \"${TERMUB_HOME}/.bashrc\" ] && \\\n" +
+            "   [ ! -f \"${TERMUB_HOME}/.profile\" ] && \\\n" +
+            "   [ ! -f \"${TERMUB_HOME}/.bash_profile\" ]; then\n" +
+            "    cat > \"${TERMUB_HOME}/.profile\" <<'TERMUB_PROFILE_EOF'\n" +
+            "# ~/.profile: executed by login shells. Source ~/.bashrc (Ubuntu default).\n" +
             "if [ -n \"$BASH_VERSION\" ] && [ -f \"$HOME/.bashrc\" ]; then\n" +
             "    . \"$HOME/.bashrc\"\n" +
             "fi\n" +
-            "TERMDEB_PROFILE_EOF\n" +
+            "TERMUB_PROFILE_EOF\n" +
             "fi\n\n" +
             "# If bash was invoked with arguments, execute them directly\n" +
             "if [ \"$1\" = \"-c\" ] || [ \"$#\" -gt 0 ]; then\n" +
-            "  exec \"${TERMDEB_PREFIX}/bin/bash\" \"$@\"\n" +
+            "  exec \"${TERMUB_PREFIX}/bin/bash\" \"$@\"\n" +
             "fi\n\n" +
-            "# Try termdeb-debian entry point\n" +
-            "TERMDEB_DEBIAN=\"${TERMDEB_PREFIX}/bin/termdeb-debian\"\n" +
-            "if [ -x \"${TERMDEB_DEBIAN}\" ]; then\n" +
-            "  # Run it, not exec: act on how the Debian session ended.\n" +
-            "  \"${TERMDEB_DEBIAN}\"\n" +
+            "# Try termub-ubuntu entry point\n" +
+            "TERMUB_UBUNTU=\"${TERMUB_PREFIX}/bin/termub-ubuntu\"\n" +
+            "if [ -x \"${TERMUB_UBUNTU}\" ]; then\n" +
+            "  # Run it, not exec: act on how the Ubuntu session ended.\n" +
+            "  \"${TERMUB_UBUNTU}\"\n" +
             "  status=\"$?\"\n\n" +
-            "  # termdeb-storage was requested from inside Debian: run it now (shows\n" +
+            "  # termub-storage was requested from inside Ubuntu: run it now (shows\n" +
             "  # the storage permission dialog) and then drop into the native shell.\n" +
-            "  if [ -f \"${TERMDEB_HOME}/.termdeb-storage\" ]; then\n" +
-            "    rm -f \"${TERMDEB_HOME}/.termdeb-storage\"\n" +
-            "    if [ -x \"${TERMDEB_PREFIX}/bin/termdeb-storage\" ]; then\n" +
-            "      \"${TERMDEB_PREFIX}/bin/termdeb-storage\"\n" +
+            "  if [ -f \"${TERMUB_HOME}/.termub-storage\" ]; then\n" +
+            "    rm -f \"${TERMUB_HOME}/.termub-storage\"\n" +
+            "    if [ -x \"${TERMUB_PREFIX}/bin/termub-storage\" ]; then\n" +
+            "      \"${TERMUB_PREFIX}/bin/termub-storage\"\n" +
             "    fi\n" +
-            "    exec \"${TERMDEB_PREFIX}/bin/bash\" --login\n" +
+            "    exec \"${TERMUB_PREFIX}/bin/bash\" --login\n" +
             "  fi\n\n" +
-            "  # termdeb-host was requested from inside Debian: drop into native shell.\n" +
-            "  if [ -f \"${TERMDEB_HOME}/.termdeb-host\" ]; then\n" +
-            "    rm -f \"${TERMDEB_HOME}/.termdeb-host\"\n" +
-            "    exec \"${TERMDEB_PREFIX}/bin/bash\" --login\n" +
+            "  # termub-host was requested from inside Ubuntu: drop into native shell.\n" +
+            "  if [ -f \"${TERMUB_HOME}/.termub-host\" ]; then\n" +
+            "    rm -f \"${TERMUB_HOME}/.termub-host\"\n" +
+            "    exec \"${TERMUB_PREFIX}/bin/bash\" --login\n" +
             "  fi\n\n" +
-            "  # Plain 'exit' from Debian: close the session like before.\n" +
+            "  # Plain 'exit' from Ubuntu: close the session like before.\n" +
             "  exit \"$status\"\n" +
             "fi\n\n" +
             "# Fallback to native shell\n" +
-            "exec \"${TERMDEB_PREFIX}/bin/bash\" --login\n";
+            "exec \"${TERMUB_PREFIX}/bin/bash\" --login\n";
 
-        writeScriptToFile(new File(binDir, "termdeb-shell-wrapper"), wrapperScript);
+        writeScriptToFile(new File(binDir, "termub-shell-wrapper"), wrapperScript);
 
-        Logger.logInfo(LOG_TAG, "TermDeb shell scripts installed to " + binDir.getAbsolutePath());
+        Logger.logInfo(LOG_TAG, "TermUB shell scripts installed to " + binDir.getAbsolutePath());
     }
 
     /**
-     * Install TermDeb shell scripts into the Debian guest rootfs so they are
+     * Install TermUB shell scripts into the Ubuntu guest rootfs so they are
      * available inside the proot environment (guest PATH includes /usr/local/bin):
      *
-     * - termdeb-host: writes the /root/.termdeb-host marker (root == the bound host
-     *   home) and exits, so termdeb-shell-wrapper drops the user into the native
-     *   TermDeb shell.
-     * - termdeb-storage: if /sdcard is not writable yet, writes the
-     *   /root/.termdeb-storage marker and exits, so termdeb-shell-wrapper runs the
-     *   host termdeb-storage (which shows the Android storage permission dialog).
+     * - termub-host: writes the /root/.termub-host marker (root == the bound host
+     *   home) and exits, so termub-shell-wrapper drops the user into the native
+     *   TermUB shell.
+     * - termub-storage: if /sdcard is not writable yet, writes the
+     *   /root/.termub-storage marker and exits, so termub-shell-wrapper runs the
+     *   host termub-storage (which shows the Android storage permission dialog).
      *
      * The guest copies use the guest's own /bin/bash shebang (the fork's bash path
      * does not exist inside the fake root).
      */
-    private static void installTermDebGuestScripts(Context context, File filesDir) throws Exception {
-        File debianRoot = new File(filesDir, "debian-root");
-        if (!debianRoot.isDirectory()) return;
+    private static void installTermUBGuestScripts(Context context, File filesDir) throws Exception {
+        File ubuntuRoot = new File(filesDir, "ubuntu-root");
+        if (!ubuntuRoot.isDirectory()) return;
 
-        File guestBinDir = new File(debianRoot, "usr/local/bin");
+        File guestBinDir = new File(ubuntuRoot, "usr/local/bin");
         guestBinDir.mkdirs();
 
         String guestHostScript = "#!/bin/bash\n" +
-            "# termdeb-host - Exit Debian to native TermDeb shell (guest copy)\n" +
-            "# Copyright (c) TermDeb Contributors - MIT License\n\n" +
+            "# termub-host - Exit Ubuntu to native TermUB shell (guest copy)\n" +
+            "# Copyright (c) TermUB Contributors - MIT License\n\n" +
             "if [ \"${1:-}\" = \"help\" ] || [ \"${1:-}\" = \"--help\" ] || [ \"${1:-}\" = \"-h\" ]; then\n" +
-            "  echo \"termdeb-host - Exit Debian to native TermDeb shell\"\n" +
+            "  echo \"termub-host - Exit Ubuntu to native TermUB shell\"\n" +
             "  echo \"\"\n" +
-            "  echo \"Usage: termdeb-host\"\n" +
-            "  echo \"  termdeb-host    Exit Debian and return to TermDeb shell\"\n" +
+            "  echo \"Usage: termub-host\"\n" +
+            "  echo \"  termub-host    Exit Ubuntu and return to TermUB shell\"\n" +
             "  echo \"\"\n" +
-            "  echo \"From the native TermDeb shell, re-enter Debian with: termdeb-debian\"\n" +
+            "  echo \"From the native TermUB shell, re-enter Ubuntu with: termub-ubuntu\"\n" +
             "  exit 0\n" +
             "fi\n\n" +
-            "# We are inside the Debian proot guest (/root is the bound host home).\n" +
-            "echo \"Exiting Debian...\"\n" +
-            "touch /root/.termdeb-host 2>/dev/null\n" +
+            "# We are inside the Ubuntu proot guest (/root is the bound host home).\n" +
+            "echo \"Exiting Ubuntu...\"\n" +
+            "touch /root/.termub-host 2>/dev/null\n" +
             "exit 0\n";
-        writeScriptToFile(new File(guestBinDir, "termdeb-host"), guestHostScript);
+        writeScriptToFile(new File(guestBinDir, "termub-host"), guestHostScript);
 
         String guestStorageScript = "#!/bin/bash\n" +
-            "# termdeb-storage - Grant Android storage access to TermDeb (guest copy)\n" +
-            "# Copyright (c) TermDeb Contributors - MIT License\n\n" +
+            "# termub-storage - Grant Android storage access to TermUB (guest copy)\n" +
+            "# Copyright (c) TermUB Contributors - MIT License\n\n" +
             "if [ \"${1:-}\" = \"help\" ] || [ \"${1:-}\" = \"--help\" ] || [ \"${1:-}\" = \"-h\" ]; then\n" +
-            "  echo \"termdeb-storage - Grant Android storage access to TermDeb\"\n" +
+            "  echo \"termub-storage - Grant Android storage access to TermUB\"\n" +
             "  echo \"\"\n" +
             "  echo \"Android shared storage is mounted at /sdcard.\"\n" +
-            "  echo \"If /sdcard is not writable yet, this command exits Debian, shows\"\n" +
-            "  echo \"the storage permission dialog in the TermDeb app, and returns\"\n" +
-            "  echo \"you to the native TermDeb shell. Re-enter Debian with 'termdeb-debian'.\"\n" +
+            "  echo \"If /sdcard is not writable yet, this command exits Ubuntu, shows\"\n" +
+            "  echo \"the storage permission dialog in the TermUB app, and returns\"\n" +
+            "  echo \"you to the native TermUB shell. Re-enter Ubuntu with 'termub-ubuntu'.\"\n" +
             "  exit 0\n" +
             "fi\n\n" +
             "# Already writable? /sdcard/Android is created by the system on every\n" +
             "# device, so require it: if the proot bind failed, /sdcard is an empty\n" +
             "# rootfs directory and the write test would give a false positive.\n" +
-            "if [ -d /sdcard/Android ] && touch /sdcard/.termdeb-storage-test 2>/dev/null; then\n" +
-            "  rm -f /sdcard/.termdeb-storage-test\n" +
+            "if [ -d /sdcard/Android ] && touch /sdcard/.termub-storage-test 2>/dev/null; then\n" +
+            "  rm -f /sdcard/.termub-storage-test\n" +
             "  echo \"Storage is already accessible. Android shared storage is mounted at /sdcard.\"\n" +
             "  exit 0\n" +
             "fi\n\n" +
             "# Ask the host shell to request the permission for us.\n" +
             "echo \"Storage permission not granted yet.\"\n" +
-            "echo \"Exiting Debian to request it from the TermDeb app...\"\n" +
-            "touch /root/.termdeb-storage 2>/dev/null\n" +
+            "echo \"Exiting Ubuntu to request it from the TermUB app...\"\n" +
+            "touch /root/.termub-storage 2>/dev/null\n" +
             "exit 0\n";
-        writeScriptToFile(new File(guestBinDir, "termdeb-storage"), guestStorageScript);
+        writeScriptToFile(new File(guestBinDir, "termub-storage"), guestStorageScript);
 
-        // Guest copies of termdeb-provision, termdeb-syscheck and termdeb-wrap64: the
+        // Guest copies of termub-provision, termub-syscheck and termub-wrap64: the
         // shared bodies are context-aware (they detect being inside the guest), so only
         // the shebang differs. The guest shebang is /bin/bash (the fork's bash path does
-        // not exist inside the fake root). termdeb-provision must exist in the guest
+        // not exist inside the fake root). termub-provision must exist in the guest
         // BEFORE the first provision run, since the host launcher executes
-        // /usr/local/bin/termdeb-provision inside proot to do the apt work.
+        // /usr/local/bin/termub-provision inside proot to do the apt work.
         String guestShebang = "#!/bin/bash\n";
-        writeScriptToFile(new File(guestBinDir, "termdeb-provision"), guestShebang + TERMDEB_PROVISION_BODY);
-        writeScriptToFile(new File(guestBinDir, "termdeb-syscheck"), guestShebang + TERMDEB_SYSCHECK_BODY);
-        writeScriptToFile(new File(guestBinDir, "termdeb-wrap64"), guestShebang + TERMDEB_WRAP64_BODY);
+        writeScriptToFile(new File(guestBinDir, "termub-provision"), guestShebang + TERMUB_PROVISION_BODY);
+        writeScriptToFile(new File(guestBinDir, "termub-syscheck"), guestShebang + TERMUB_SYSCHECK_BODY);
+        writeScriptToFile(new File(guestBinDir, "termub-wrap64"), guestShebang + TERMUB_WRAP64_BODY);
 
-        // The ARM64 launcher and scanner used by termdeb-wrap64 (launcher replaces
+        // The ARM64 launcher and scanner used by termub-wrap64 (launcher replaces
         // each x86_64 binary; the scanner finds them with raw syscalls so scans stay
         // fast even under proot). They must live at the exact paths the wrap tool
         // expects.
-        File guestLibexecDir = new File(debianRoot, "usr/local/libexec");
+        File guestLibexecDir = new File(ubuntuRoot, "usr/local/libexec");
         guestLibexecDir.mkdirs();
         try {
-            extractAsset(context, TERMDEB_BOX64_DIR + "/termdeb-x86_64-launcher",
-                new File(guestLibexecDir, "termdeb-x86_64-launcher"));
-            setExecutable(new File(guestLibexecDir, "termdeb-x86_64-launcher"));
-            extractAsset(context, TERMDEB_BOX64_DIR + "/termdeb-scan64",
-                new File(guestLibexecDir, "termdeb-scan64"));
-            setExecutable(new File(guestLibexecDir, "termdeb-scan64"));
-            extractAsset(context, TERMDEB_BOX64_DIR + "/termdeb-wrapd",
-                new File(guestLibexecDir, "termdeb-wrapd"));
-            setExecutable(new File(guestLibexecDir, "termdeb-wrapd"));
+            extractAsset(context, TERMUB_BOX64_DIR + "/termub-x86_64-launcher",
+                new File(guestLibexecDir, "termub-x86_64-launcher"));
+            setExecutable(new File(guestLibexecDir, "termub-x86_64-launcher"));
+            extractAsset(context, TERMUB_BOX64_DIR + "/termub-scan64",
+                new File(guestLibexecDir, "termub-scan64"));
+            setExecutable(new File(guestLibexecDir, "termub-scan64"));
+            extractAsset(context, TERMUB_BOX64_DIR + "/termub-wrapd",
+                new File(guestLibexecDir, "termub-wrapd"));
+            setExecutable(new File(guestLibexecDir, "termub-wrapd"));
         } catch (Exception e) {
             Logger.logError(LOG_TAG, "Box64 launcher/scanner/watcher installation failed (non-fatal): " + e.getMessage());
         }
 
-        // The Box64 layer is refreshed on the HOST side by termdeb-debian before
+        // The Box64 layer is refreshed on the HOST side by termub-ubuntu before
         // entering the guest (no proot/ptrace overhead, so it is fast enough to run
         // at every session start). Remove the old guest login hook if present.
         try {
-            new File(debianRoot, "etc/profile.d/termdeb-box64.sh").delete();
+            new File(ubuntuRoot, "etc/profile.d/termub-box64.sh").delete();
         } catch (Exception ignored) {
         }
 
-        Logger.logInfo(LOG_TAG, "TermDeb guest scripts installed to " + guestBinDir.getAbsolutePath());
+        Logger.logInfo(LOG_TAG, "TermUB guest scripts installed to " + guestBinDir.getAbsolutePath());
     }
 
     /**
-     * Install the ADB bridge guest client as ${TERMDEB_UROOT}/usr/bin/adb so
-     * programs inside the Debian/PRoot guest use the normal adb interface
+     * Install the ADB bridge guest client as ${TERMUB_UROOT}/usr/bin/adb so
+     * programs inside the Ubuntu/PRoot guest use the normal adb interface
      * (adb devices/shell/push/install/...). The server side runs in the app
-     * process (TermdebAdbBridge) and is reached over the shared loopback, so
+     * process (TermubAdbBridge) and is reached over the shared loopback, so
      * the guest only needs the binary. Idempotent: re-extracted on every app
-     * start like the other TermDeb runtime files. Non-fatal on failure: the
+     * start like the other TermUB runtime files. Non-fatal on failure: the
      * guest then simply has no adb command, like a device without
      * platform-tools.
      */
-    private static void installTermDebAdbClient(Context context, File filesDir) {
-        File debianRoot = new File(filesDir, "debian-root");
-        if (!debianRoot.isDirectory()) {
-            Logger.logDebug(LOG_TAG, "ADB client install skipped: no Debian rootfs yet");
+    private static void installTermUBAdbClient(Context context, File filesDir) {
+        File ubuntuRoot = new File(filesDir, "ubuntu-root");
+        if (!ubuntuRoot.isDirectory()) {
+            Logger.logDebug(LOG_TAG, "ADB client install skipped: no Ubuntu rootfs yet");
             return;
         }
         try {
-            File adbBin = new File(debianRoot, "usr/bin/adb");
+            File adbBin = new File(ubuntuRoot, "usr/bin/adb");
             adbBin.getParentFile().mkdirs();
-            extractAsset(context, TERMDEB_ADB_DIR + "/adb", adbBin);
+            extractAsset(context, TERMUB_ADB_DIR + "/adb", adbBin);
             setExecutable(adbBin);
             Logger.logInfo(LOG_TAG, "ADB guest client installed to " + adbBin.getAbsolutePath());
         } catch (Exception e) {
@@ -2726,17 +2726,17 @@ public final class TermuxInstaller {
      * This creates a shell script that transparently routes x86_64 binaries through Box64.
      */
     private static void setupElfWrapper(File filesDir) throws Exception {
-        File wrapperScript = new File(filesDir, "usr/bin/termdeb-exec");
+        File wrapperScript = new File(filesDir, "usr/bin/termub-exec");
         wrapperScript.getParentFile().mkdirs();
 
         String wrapperContent = "#!" + filesDir.getAbsolutePath() + "/usr/bin/bash\n" +
-            "# TermDeb ELF Architecture Detection Wrapper\n" +
+            "# TermUB ELF Architecture Detection Wrapper\n" +
             "# Automatically routes x86_64 binaries through Box64\n" +
-            "TERMDEB_PREFIX=\"" + filesDir.getParent() + "/files/usr\"\n" +
-            "BOX64=\"${TERMDEB_PREFIX}/bin/box64\"\n" +
+            "TERMUB_PREFIX=\"" + filesDir.getParent() + "/files/usr\"\n" +
+            "BOX64=\"${TERMUB_PREFIX}/bin/box64\"\n" +
             "\n" +
             "if [ -z \"$1\" ]; then\n" +
-            "  echo \"Usage: termdeb-exec <program> [args...]\"\n" +
+            "  echo \"Usage: termub-exec <program> [args...]\"\n" +
             "  exit 1\n" +
             "fi\n" +
             "\n" +

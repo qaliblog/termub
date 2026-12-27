@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — device-listing integration for Wireless Debugging.
+ * TermUB ADB bridge — device-listing integration for Wireless Debugging.
  *
  * Lives in com.termux.app.adb so the package-private DeviceServices surface
  * (devicesList) is visible. Verifies that live wireless transports appear in
@@ -64,7 +64,7 @@ public class DeviceListWirelessTest {
 
         String longList = DeviceServices.devicesList(true);
         assertTrue("long form must include the product banner",
-            longList.contains("product:termdeb_bridge"));
+            longList.contains("product:termub_bridge"));
     }
 
     @Test

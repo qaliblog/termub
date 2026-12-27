@@ -1,5 +1,5 @@
 /*
- * TermDeb ADB bridge — MiniCert (self-signed X.509 builder) tests.
+ * TermUB ADB bridge — MiniCert (self-signed X.509 builder) tests.
  *
  * Parses the generated DER with the standard JVM CertificateFactory — the
  * same grammar Conscrypt parses on-device — and verifies the signature, the
@@ -29,11 +29,11 @@ public class MiniCertTest {
     @Test
     public void generatedCertParsesAndVerifies() throws Exception {
         KeyPair kp = rsaKeyPair();
-        X509Certificate cert = MiniCert.generate("termdeb-test",
+        X509Certificate cert = MiniCert.generate("termub-test",
             (java.security.interfaces.RSAPublicKey) kp.getPublic(), kp.getPrivate());
 
-        assertEquals("CN=termdeb-test", cert.getSubjectX500Principal().getName());
-        assertEquals("CN=termdeb-test", cert.getIssuerX500Principal().getName());
+        assertEquals("CN=termub-test", cert.getSubjectX500Principal().getName());
+        assertEquals("CN=termub-test", cert.getIssuerX500Principal().getName());
         assertEquals(3, cert.getVersion()); // v3
 
         // Signature verifies against the enclosed public key.
@@ -49,14 +49,14 @@ public class MiniCertTest {
     @Test
     public void signatureCoversTheTbsBytes() throws Exception {
         KeyPair kp = rsaKeyPair();
-        X509Certificate cert = MiniCert.generate("termdeb-tbs",
+        X509Certificate cert = MiniCert.generate("termub-tbs",
             (java.security.interfaces.RSAPublicKey) kp.getPublic(), kp.getPrivate());
 
-        // Tamper with a byte inside the subject CN ("termdeb-tbs"), which is
+        // Tamper with a byte inside the subject CN ("termub-tbs"), which is
         // opaque string content inside the TBS — the certificate still parses,
         // but the signature can no longer verify.
         byte[] der = cert.getEncoded();
-        byte[] needle = "termdeb-tbs".getBytes("US-ASCII");
+        byte[] needle = "termub-tbs".getBytes("US-ASCII");
         int at = indexOf(der, needle);
         assertTrue("subject CN must be present in the DER", at >= 0);
         der[at] ^= 0x01;
@@ -86,9 +86,9 @@ public class MiniCertTest {
     public void differentKeysProduceDifferentCerts() throws Exception {
         KeyPair kp1 = rsaKeyPair();
         KeyPair kp2 = rsaKeyPair();
-        X509Certificate c1 = MiniCert.generate("termdeb",
+        X509Certificate c1 = MiniCert.generate("termub",
             (java.security.interfaces.RSAPublicKey) kp1.getPublic(), kp1.getPrivate());
-        X509Certificate c2 = MiniCert.generate("termdeb",
+        X509Certificate c2 = MiniCert.generate("termub",
             (java.security.interfaces.RSAPublicKey) kp2.getPublic(), kp2.getPrivate());
         assertNotNull(c1.getPublicKey());
         assertEquals(kp1.getPublic(), c1.getPublicKey());
