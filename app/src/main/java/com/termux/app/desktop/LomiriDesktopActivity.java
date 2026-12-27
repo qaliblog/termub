@@ -638,13 +638,22 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
             if (!runtimeInstalled && TermuxInstaller.hasTermUBAssets(this)) {
                 TermuxInstaller.installTermUBRuntime(this, installDesktop);
-            } else if (!TermuxInstaller.isDesktopProvisioned(ubuntuRoot) && TermuxInstaller.hasTermUBAssets(this)) {
-                // The installed rootfs came from an APK that shipped a rootfs without the
-                // Lomiri/Mir payload (or its extraction was incomplete). Reinstall the
-                // runtime so the bundled desktop-provisioned rootfs is unpacked; otherwise
+            } else if (!TermuxInstaller.isDesktopProvisioned(ubuntuRoot)
+                    && TermuxInstaller.hasTermUBAssets(this)
+                    && TermuxInstaller.hasDesktopAssets(this)) {
+                // The installed rootfs came from an older desktop APK that shipped a rootfs
+                // without the Lomiri/Mir payload (or its extraction was incomplete). Reinstall
+                // the runtime so the bundled desktop-provisioned rootfs is unpacked; otherwise
                 // the guest session aborts with "no Mir server binary found", because the
                 // extraction step only runs when ubuntu-root is absent.
                 TermuxInstaller.reinstallTermUBRuntime(this, installDesktop);
+            } else if (!TermuxInstaller.isDesktopProvisioned(ubuntuRoot)) {
+                // This APK has no Lomiri/Mir payload (it is the terminal-only build). Do not
+                // wipe and re-extract the guest rootfs in an endless loop: show the reason and
+                // leave the user's installed runtime intact.
+                Log.e(LOG_TAG, "This APK does not include the Lomiri/Mir desktop payload; "
+                    + "install the Lomiri desktop APK to use the desktop.");
+                return;
             } else if (!TermuxInstaller.isDesktopHostOverlayCurrent(this) && TermuxInstaller.hasDesktopAssets(this)) {
                 // The guest rootfs already carries the Lomiri/Mir payload (it was provisioned by a
                 // previous desktop build), but the host-side overlay that enters Ubuntu and starts

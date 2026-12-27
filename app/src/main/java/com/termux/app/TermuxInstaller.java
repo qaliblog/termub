@@ -1018,7 +1018,7 @@ public final class TermuxInstaller {
                     if (ubuntuDir.exists()) {
                         FileUtils.deleteFile("termub desktop ubuntu rootfs", ubuntuDir.getAbsolutePath(), true);
                     }
-                    File readyMarker = new File(filesDir, ".termub-runtime-ready");
+                    File readyMarker = new File(filesDir, ".termub-runtime-ready-v2");
                     if (readyMarker.exists() && !readyMarker.delete()) {
                         Logger.logWarn(LOG_TAG, "Could not remove the runtime ready marker; reinstall still proceeds");
                     }
@@ -1100,7 +1100,7 @@ public final class TermuxInstaller {
                     // bootstrap ships no python3, so it cannot launch the guest here.
                     File filesDir = context.getFilesDir();
                     File ubuntuDir = new File(filesDir, "ubuntu-root");
-                    File readyMarker = new File(filesDir, ".termub-runtime-ready");
+                    File readyMarker = new File(filesDir, ".termub-runtime-ready-v2");
 
                     // Fast path: a previous install already validated the runtime. Just make
                     // sure the launch scripts are present and skip the heavy work.
@@ -1122,7 +1122,7 @@ public final class TermuxInstaller {
                         //    staging directory is removed on the next launch and extraction retried.
                         //  * Every configuration step below is idempotent, so a relaunch after an
                         //    interruption simply continues where it left off.
-                        //  * The .termub-runtime-ready marker is written only after the whole
+                        //  * The .termub-runtime-ready-v2 marker is written only after the whole
                         //    runtime has been validated (validateTermUBRuntime()).
 
                         File stagingDir = new File(filesDir, "ubuntu-root.staging");
@@ -1182,6 +1182,16 @@ public final class TermuxInstaller {
                         // Extract Ubuntu rootfs (large file). Extract into staging, then rename
                         // atomically so an interrupted extraction is detected and retried on the
                         // next launch instead of leaving a corrupt rootfs.
+                        // An earlier interrupted extraction, or a rootfs extracted from a
+                        // tarball with hard links (which Android app-data filesystems refuse
+                        // to create), leaves ubuntu-root present but unusable (dangling
+                        // /usr/bin/env and coreutils symlinks). Do not reuse such a tree
+                        // forever: remove it and extract the fixed rootfs asset again.
+                        if (ubuntuDir.exists() && !isRootfsUsable(ubuntuDir)) {
+                            Logger.logWarn(LOG_TAG, "Existing Ubuntu rootfs is incomplete; removing it and re-extracting");
+                            FileUtils.deleteFile("incomplete ubuntu rootfs", ubuntuDir.getAbsolutePath(), true);
+                        }
+
                         if (!ubuntuDir.exists()) {
                             try {
                                 if (!stagingDir.mkdirs() && !stagingDir.isDirectory()) {
@@ -2044,7 +2054,8 @@ public final class TermuxInstaller {
         // 7. Guest core tools
         boolean guestToolsOk = hasRootfs &&
             new File(ubuntuRoot, "bin/bash").exists() &&
-            new File(ubuntuRoot, "usr/bin/env").exists() &&
+            new File(ubuntuRoot, "usr/bin/env").isFile() &&
+            new File(ubuntuRoot, "usr/bin/ls").isFile() &&
             new File(ubuntuRoot, "usr/bin/apt-get").exists();
         addValidationResult(passed, failed, "guest core tools (bash, env, apt-get)", guestToolsOk);
 
@@ -2087,9 +2098,22 @@ public final class TermuxInstaller {
         return file.isFile() && file.canExecute();
     }
 
+    /**
+     * Whether an extracted Ubuntu rootfs is complete enough to enter. Follows symlinks
+     * (File.isFile() resolves them), so a rootfs whose /usr/bin/env -> coreutils symlink
+     * is dangling is correctly reported as unusable.
+     */
+    private static boolean isRootfsUsable(File ubuntuDir) {
+        return new File(ubuntuDir, "etc/os-release").isFile()
+            && new File(ubuntuDir, "bin/bash").exists()
+            && new File(ubuntuDir, "usr/bin/env").isFile()
+            && new File(ubuntuDir, "usr/bin/ls").isFile()
+            && new File(ubuntuDir, "usr/bin/apt-get").exists();
+    }
+
     /** Write the marker that declares the runtime installed and validated. */
     private static void writeReadyMarker(File filesDir) throws Exception {
-        File marker = new File(filesDir, ".termub-runtime-ready");
+        File marker = new File(filesDir, ".termub-runtime-ready-v2");
         java.io.FileWriter writer = new java.io.FileWriter(marker);
         writer.write("TermUB runtime installed and validated at " + new java.util.Date().toString() + "\n");
         writer.close();

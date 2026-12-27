@@ -50,14 +50,21 @@ UBUNTU_SOURCES_EOF
   export DEBIAN_FRONTEND=noninteractive
   export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
   echo "TermUB: running apt-get update..."
-  timeout 180 apt-get update -qq 2>&1 | tail -2
+  # --foreground keeps apt in the session's foreground process group. GNU timeout
+  # otherwise moves it into a background pgrp, where a tty read/ioctl gets
+  # SIGTTIN/SIGTTOU and stops the process (observed on device: apt-get stuck in
+  # state T, so first-start provisioning never finished). Redirect stdin as well
+  # so maintainer scripts cannot block waiting for input under proot.
+  timeout --foreground -k 5 180 apt-get update -qq </dev/null 2>&1 | tail -2
   rc=${PIPESTATUS[0]:-$?}
   if [ "$rc" != "0" ]; then
     echo "TermUB: apt-get update failed (offline?). Provisioning will retry on the next start."
     exit 1
   fi
   echo "TermUB: installing systemd, dbus, ca-certificates, locales..."
-  timeout 600 apt-get install -y --no-install-recommends systemd dbus ca-certificates locales 2>&1 | tail -3
+  timeout --foreground -k 10 600 apt-get install -y --no-install-recommends \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+    systemd dbus ca-certificates locales </dev/null 2>&1 | tail -3
   rc=${PIPESTATUS[0]:-$?}
   # dpkg maintainer scripts (systemd postinst) may warn under proot; what matters
   # is that the systemd binary landed in the guest.

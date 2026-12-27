@@ -170,6 +170,15 @@ if ! "${PROOT}" --help >/dev/null 2>&1; then
   exec "${TERMUB_PREFIX}/bin/bash" --login
 fi
 
+# Fail fast with a clear message if the extracted rootfs is incomplete (for
+# example a dangling /usr/bin/env symlink), rather than letting proot abort.
+if [ ! -e "${TERMUB_UROOT}/usr/bin/env" ] || [ ! -e "${TERMUB_UROOT}/bin/bash" ]; then
+  echo "TermUB: Ubuntu rootfs at ${TERMUB_UROOT} is incomplete (missing /usr/bin/env or /bin/bash)."
+  echo "TermUB: Clear TermUB app data or reinstall the latest APK to re-extract the rootfs."
+  echo "TermUB: Falling back to the native TermUB shell (Ubuntu features unavailable)."
+  exec "${TERMUB_PREFIX}/bin/bash" --login
+fi
+
 # Launch Ubuntu via proot (no root required): complete Linux userspace with
 # /proc, /sys, /dev, /dev/pts, tmpfs-style /dev/shm, /run, /sdcard, storage,
 # DNS and Box64 all bound in. x86_64 binaries are routed through box64 by

@@ -296,6 +296,30 @@ task prepareTermUBAssets {
         def ubuntu = manifest.ubuntu
         def ubuntuTar = new File(termubDownloadsDir, ubuntu.filename)
 
+        // Android app-data filesystems deny hard links, so toybox tar cannot extract
+        // the hard-linked entries in the Ubuntu Base tarball (the coreutils applets in
+        // /usr/lib/cargo/bin/coreutils). Rewrite hard links as relative symlinks before
+        // the tarball is packaged as an APK asset; without this /usr/bin/env and most
+        // coreutils commands are dangling symlinks and proot cannot start the guest.
+        def normalizeUbuntuAsset = { File sourceTar, File targetTar, String label ->
+            def normalizeScript = new File(termubAssetsDir, 'prebuilt/normalize-ubuntu-tar.py')
+            if (!normalizeScript.exists()) {
+                throw new GradleException("Rootfs normalizer not found: ${normalizeScript.absolutePath}")
+            }
+            def normalized = new File(termubBuildDir, targetTar.name + '.normalized.tar.gz')
+            normalized.parentFile.mkdirs()
+            if (normalized.exists()) normalized.delete()
+            if (!execCommand("${label}: rewrite hard links as symlinks",
+                "python3", normalizeScript.absolutePath, sourceTar.absolutePath, normalized.absolutePath)) {
+                throw new GradleException("Failed to normalize Ubuntu rootfs tarball")
+            }
+            targetTar.parentFile.mkdirs()
+            java.nio.file.Files.copy(normalized.toPath(), targetTar.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            logger.quiet("  [ubuntu] ${label}: hard links converted to symlinks (${targetTar.length() / (1024*1024)} MB)")
+            normalized
+        }
+
         try {
             if (downloadAsset("ubuntu", ubuntu.url, ubuntu.sha256, ubuntuTar, termubOffline)) {
                 def apkUbuntu = new File(termubApkAssetsDir, "ubuntu/ubuntu-2604-arm64.tar.gz")
@@ -342,7 +366,8 @@ task prepareTermUBAssets {
                     }
 
                     if (alreadyProvisioned) {
-                        // Already provisioned - just use it as-is
+                        // Already provisioned - keep it, but make sure it has no hard links.
+                        normalizeUbuntuAsset(apkUbuntu, apkUbuntu, 'existing provisioned rootfs')
                         assetsReady++
                     } else {
                     // Extract the Ubuntu 26.04 LTS rootfs tarball, run apt-get install inside Docker
@@ -390,9 +415,8 @@ task prepareTermUBAssets {
                             throw new GradleException("Failed to re-tar provisioned rootfs")
                         }
 
-                        // Copy provisioned tarball to APK assets
-                        java.nio.file.Files.copy(provisionedTar.toPath(), apkUbuntu.toPath(),
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        // Copy provisioned tarball to APK assets (with hard links rewritten)
+                        normalizeUbuntuAsset(provisionedTar, apkUbuntu, 'provisioned rootfs')
                         logger.quiet("  [ubuntu] READY PRE-PROVISIONED (26.04 ARM64, ${apkUbuntu.length() / (1024*1024)} MB)")
                         logger.quiet("  [ubuntu] Packages: systemd, dbus, ca-certificates, locales (bundled in rootfs)")
                         provisioned = true
@@ -413,9 +437,9 @@ task prepareTermUBAssets {
                         // marker (see findProvisionMarker above).
                         if (existingMarker != null) {
                             logger.quiet("  [ubuntu] Keeping the existing provisioned rootfs (${existingMarker}); not overwriting it with the raw download.")
-                        } else if (!apkUbuntu.exists() || apkUbuntu.length() != ubuntuTar.length()) {
-                            java.nio.file.Files.copy(ubuntuTar.toPath(), apkUbuntu.toPath(),
-                                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                            normalizeUbuntuAsset(apkUbuntu, apkUbuntu, 'existing provisioned rootfs')
+                        } else {
+                            normalizeUbuntuAsset(ubuntuTar, apkUbuntu, 'Ubuntu 26.04 rootfs')
                         }
                         logger.quiet("  [ubuntu] READY (26.04 ARM64, ${ubuntuTar.length() / (1024*1024)} MB)")
                         assetsReady++
@@ -431,9 +455,9 @@ task prepareTermUBAssets {
                     // no Lomiri/Mir payload.
                     if (existingMarker != null) {
                         logger.quiet("  [ubuntu] Keeping the existing provisioned rootfs (${existingMarker}, ${apkUbuntu.length() / (1024*1024)} MB); not overwriting it with the raw download.")
-                    } else if (!apkUbuntu.exists() || apkUbuntu.length() != ubuntuTar.length()) {
-                        java.nio.file.Files.copy(ubuntuTar.toPath(), apkUbuntu.toPath(),
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        normalizeUbuntuAsset(apkUbuntu, apkUbuntu, 'existing provisioned rootfs')
+                    } else {
+                        normalizeUbuntuAsset(ubuntuTar, apkUbuntu, 'Ubuntu 26.04 rootfs')
                     }
                     logger.quiet("  [ubuntu] READY (26.04 ARM64, ${ubuntuTar.length() / (1024*1024)} MB)")
                     if (provisionRootfs && termubOffline) {
@@ -1103,6 +1127,35 @@ task prepareTermUBDesktopAssets {
     doLast {
         def rootDir = project.rootDir
         def desktopAssetsDir = new File(rootDir, 'app/src/main/assets/termub-desktop')
+
+        // The overlay is what makes the launcher route into LomiriDesktopActivity
+        // (TermuxInstaller.hasDesktopAssets() checks this asset directory). Only a
+        // rootfs provisioned with Lomiri/Mir can actually run the desktop, so stage
+        // the overlay only when the bundled rootfs carries the desktop marker.
+        // Otherwise every normal (terminal) build would open the desktop view and
+        // try to start a desktop that has no Mir server, leaving no usable terminal.
+        def ubuntuAssetsDir = new File(rootDir, 'app/src/main/assets/termub-runtime/ubuntu')
+        def hasDesktopPayload = false
+        if (ubuntuAssetsDir.isDirectory()) {
+            def tarCandidates = (ubuntuAssetsDir.listFiles() ?: []).findAll {
+                it.name.startsWith('ubuntu-2604-arm64.tar')
+            }
+            hasDesktopPayload = tarCandidates.any { File tarFile ->
+                try {
+                    def flag = tarFile.name.endsWith('.xz') ? '-tJf' : (tarFile.name.endsWith('.gz') ? '-tzf' : '-tf')
+                    def proc = ["sh", "-c", "tar ${flag} '${tarFile.absolutePath}' 2>/dev/null | grep -qxE '(\\./)?etc/termub-desktop-provisioned'"].execute()
+                    proc.waitFor() == 0
+                } catch (Exception ignored) {
+                    false
+                }
+            }
+        }
+        if (!hasDesktopPayload) {
+            logger.quiet('  [desktop] bundled rootfs is not desktop-provisioned; not staging overlay')
+            if (desktopAssetsDir.exists()) desktopAssetsDir.deleteDir()
+            return
+        }
+
         def hostDir = new File(desktopAssetsDir, 'host')
         def guestDir = new File(desktopAssetsDir, 'guest')
         hostDir.mkdirs()

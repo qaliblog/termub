@@ -79,6 +79,14 @@ if [ -x "${TERMUB_UBUNTU_BIN}" ]; then
         exec "${TERMUB_PREFIX}/bin/bash" --login
     fi
 
+    # If Ubuntu failed to start (proot could not enter the guest, broken rootfs,
+    # ...), keep the terminal usable by dropping into the native TermUB shell
+    # instead of closing the session and leaving the user with no terminal.
+    if [ "$status" -ne 0 ]; then
+        echo "TermUB: Ubuntu session failed to start (exit status ${status}); starting the native TermUB shell."
+        exec "${TERMUB_PREFIX}/bin/bash" --login
+    fi
+
     # Plain 'exit' from Ubuntu: close the session like before.
     exit "$status"
 fi
