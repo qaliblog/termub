@@ -384,7 +384,7 @@ jobs:
           echo "RESULT: THE BUILT APK SHIPS THE DESKTOP-PROVISIONED ROOTFS"
 
       - name: Upload Lomiri desktop APKs
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: termub-lomiri-desktop-${{ env.PACKAGE_VARIANT }}
           path: |
