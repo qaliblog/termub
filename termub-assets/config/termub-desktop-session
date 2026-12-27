@@ -268,7 +268,7 @@ wait_for_system_bus() {
 # on the host), so they survive desktop restarts, rotations and rootfs reinstalls.
 # They are applied only when the marker for this script version is missing, which
 # makes every later session pay a single `test -f`.
-TUNE_MARKER="${HOME}/.termub-desktop-tuned-3"
+TUNE_MARKER="${HOME}/.termub-desktop-tuned-5"
 apply_desktop_effects_off() {
   command -v gsettings >/dev/null 2>&1 || return 0
   # lowgfx            - Lomiri's own low-graphics mode: no fancy window effects (the
@@ -281,16 +281,30 @@ apply_desktop_effects_off() {
   #
   # Every key is applied with `|| true`: a Lomiri build that does not have one simply
   # ignores it, and a missing key must never stop the session.
-  gsettings set com.lomiri.Shell lowgfx true 2>/dev/null || true
-  gsettings set com.lomiri.Shell enable-blur false 2>/dev/null || true
-  gsettings set com.lomiri.Shell minimize-fast-duration 0 2>/dev/null || true
-  gsettings set com.lomiri.Shell minimize-slow-duration 0 2>/dev/null || true
-  gsettings set com.lomiri.Shell minimize-speed-threshold 1000 2>/dev/null || true
-  gsettings set org.gnome.desktop.interface enable-animations false 2>/dev/null || true
-  gsettings set org.gnome.desktop.interface gtk-enable-animations false 2>/dev/null || true
-  gsettings set org.gnome.desktop.interface enable-hot-corners false 2>/dev/null || true
-  gsettings set org.gnome.desktop.wm.preferences animate-minimize false 2>/dev/null || true
-  gsettings set org.gnome.desktop.wm.preferences animate-shade false 2>/dev/null || true
+  set_gsettings() {
+    gsettings set "$@" 2>/dev/null || true
+  }
+  # gsettings needs a working D-Bus/dconf activation path. Under proot the plain
+  # session bus may not activate dconf, so run the writes in a throwaway dbus session
+  # when dbus-run-session is available. (This is what makes the values persist.)
+  if command -v dbus-run-session >/dev/null 2>&1; then
+    dbus-run-session -- bash -c 'gsettings set com.lomiri.Shell lowgfx true || true; gsettings set com.lomiri.Shell enable-blur false || true; gsettings set com.lomiri.Shell minimize-fast-duration 0 || true; gsettings set com.lomiri.Shell minimize-slow-duration 0 || true; gsettings set com.lomiri.Shell minimize-speed-threshold 1000 || true; gsettings set org.gnome.desktop.interface enable-animations false || true; gsettings set org.gnome.desktop.interface gtk-enable-animations false || true; gsettings set org.gnome.desktop.interface enable-hot-corners false || true; gsettings set org.gnome.desktop.wm.preferences animate-minimize false || true; gsettings set org.gnome.desktop.wm.preferences animate-shade false || true; gsettings set com.lomiri.Shell usage-mode Windowed || true; gsettings set com.lomiri.Shell autohide-launcher false || true; gsettings set com.lomiri.Shell form-factor Desktop || true' >/dev/null 2>&1 || true
+    return 0
+  fi
+  set_gsettings com.lomiri.Shell lowgfx true
+  set_gsettings com.lomiri.Shell enable-blur false
+  set_gsettings com.lomiri.Shell minimize-fast-duration 0
+  set_gsettings com.lomiri.Shell minimize-slow-duration 0
+  set_gsettings com.lomiri.Shell minimize-speed-threshold 1000
+  set_gsettings org.gnome.desktop.interface enable-animations false
+  set_gsettings org.gnome.desktop.interface gtk-enable-animations false
+  set_gsettings org.gnome.desktop.interface enable-hot-corners false
+  set_gsettings org.gnome.desktop.wm.preferences animate-minimize false
+  set_gsettings org.gnome.desktop.wm.preferences animate-shade false
+  set_gsettings com.lomiri.Shell usage-mode Windowed
+  set_gsettings com.lomiri.Shell autohide-launcher false
+  set_gsettings com.lomiri.Shell form-factor Desktop
+  set_gsettings com.lomiri.Shell launcher-position Left
   # QtQuick: the basic render loop draws on the GUI thread instead of handing frames to a
   # separate render thread. With llvmpipe there is no GPU to overlap with, so the threaded
   # loop only adds a hand-off per frame - and it is the hand-off that makes a resize (or a

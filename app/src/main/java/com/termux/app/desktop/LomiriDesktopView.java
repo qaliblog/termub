@@ -194,6 +194,11 @@ public final class LomiriDesktopView extends View {
     private int mPointerY;
     private boolean mPointerValid;
     private int mPointerFrameWidth;
+
+    /** View-space position of the last injected pointer, for drawing the cursor. */
+    private boolean mCursorValid;
+    private float mCursorViewX;
+    private float mCursorViewY;
     private int mPointerFrameHeight;
 
     /** Scratch for {@link #viewToFrame} so a move does not allocate. */
@@ -446,6 +451,10 @@ public final class LomiriDesktopView extends View {
                 }
             }
         }
+
+        // Draw the desktop pointer on top of the frame so the user can see where
+        // touch/trackpad input lands. It moves only in response to real pointer events.
+        drawPointerCursor(canvas);
 
         // The control circle is always on top: it must stay reachable over the guest's panel
         // and over the loading spinner.
@@ -862,7 +871,11 @@ public final class LomiriDesktopView extends View {
         mPointerValid = true;
         mPointerFrameWidth = frameWidth;
         mPointerFrameHeight = frameHeight;
+        mCursorValid = true;
+        mCursorViewX = x;
+        mCursorViewY = y;
         display.sendTouch(LomiriDesktopDisplay.TOUCH_ACTION_MOVE, px, py);
+        postInvalidateOnAnimation();
     }
 
     /** Move the guest pointer by a view-space delta (touchpad behaviour). */
@@ -885,6 +898,7 @@ public final class LomiriDesktopView extends View {
             mPointerValid = true;
             mPointerFrameWidth = frameWidth;
             mPointerFrameHeight = frameHeight;
+            updateCursorViewFromPointer();
             mDragRemainderX = 0f;
             mDragRemainderY = 0f;
         }
@@ -899,7 +913,9 @@ public final class LomiriDesktopView extends View {
 
         mPointerX = clamp(mPointerX + stepX, 0, frameWidth - 1);
         mPointerY = clamp(mPointerY + stepY, 0, frameHeight - 1);
+        updateCursorViewFromPointer();
         display.sendTouch(LomiriDesktopDisplay.TOUCH_ACTION_MOVE, mPointerX, mPointerY);
+        postInvalidateOnAnimation();
     }
 
     /** Press and release a pointer button at the current pointer position. */
@@ -920,6 +936,7 @@ public final class LomiriDesktopView extends View {
             mPointerValid = true;
             mPointerFrameWidth = frameWidth;
             mPointerFrameHeight = frameHeight;
+            updateCursorViewFromPointer();
         }
         display.sendTouch(LomiriDesktopDisplay.TOUCH_ACTION_DOWN, mPointerX, mPointerY, button);
         display.sendTouch(LomiriDesktopDisplay.TOUCH_ACTION_UP, mPointerX, mPointerY, button);
@@ -928,6 +945,49 @@ public final class LomiriDesktopView extends View {
     private static int clamp(int value, int min, int max) {
         if (max < min) return min;
         return Math.max(min, Math.min(max, value));
+    }
+
+    /** Keep the drawn cursor aligned with the guest pointer position. */
+    private void updateCursorViewFromPointer() {
+        int frameWidth = mFrameWidth;
+        int frameHeight = mFrameHeight;
+        if (!mPointerValid || frameWidth <= 0 || frameHeight <= 0) return;
+        computeDestination(getWidth(), getHeight(), frameWidth, frameHeight, mInputRect);
+        float sx = (float) mInputRect.width() / frameWidth;
+        float sy = (float) mInputRect.height() / frameHeight;
+        mCursorViewX = mInputRect.left + (mPointerX + 0.5f) * sx;
+        mCursorViewY = mInputRect.top + (mPointerY + 0.5f) * sy;
+        mCursorValid = true;
+    }
+
+    /** Draw a visible pointer so touch/trackpad position is visible on the desktop. */
+    private void drawPointerCursor(@NonNull Canvas canvas) {
+        if (!mCursorValid) return;
+        float x = mCursorViewX;
+        float y = mCursorViewY;
+        float d = getResources().getDisplayMetrics().density;
+        float h = 18f * d; // cursor height
+        float w = 12f * d;
+        // White arrow with dark outline.
+        android.graphics.Path path = new android.graphics.Path();
+        path.moveTo(x, y);
+        path.lineTo(x, y + h);
+        path.lineTo(x + w * 0.32f, y + h * 0.72f);
+        path.lineTo(x + w * 0.58f, y + h * 0.98f);
+        path.lineTo(x + w * 0.74f, y + h * 0.90f);
+        path.lineTo(x + w * 0.48f, y + h * 0.62f);
+        path.lineTo(x + w, y + h * 0.62f);
+        path.close();
+        Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        fill.setColor(Color.WHITE);
+        fill.setStyle(Paint.Style.FILL);
+        Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        stroke.setColor(Color.BLACK);
+        stroke.setStyle(Paint.Style.STROKE);
+        stroke.setStrokeWidth(1.5f * d);
+        stroke.setStrokeJoin(Paint.Join.ROUND);
+        canvas.drawPath(path, fill);
+        canvas.drawPath(path, stroke);
     }
 
     // ---------------------------------------------------------------- geometry

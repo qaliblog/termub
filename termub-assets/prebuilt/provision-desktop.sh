@@ -99,6 +99,14 @@ if [ ! -f "${GPU_PROBE_SRC}" ]; then
 fi
 cp "${GPU_PROBE_SRC}" "${STAGE_DIR}/termub-egl-probe.c"
 
+# Checked-in Wayland protocol XMLs: staged into the chroot so the build is
+# reproducible and does not depend on upstream raw.githubusercontent.com access.
+for _xml in wlr-screencopy-unstable-v1.xml wlr-virtual-pointer-unstable-v1.xml virtual-keyboard-unstable-v1.xml; do
+  if [ -f "${SCRIPT_DIR}/${_xml}" ]; then
+    cp "${SCRIPT_DIR}/${_xml}" "${STAGE_DIR}/";
+  fi
+done
+
 # The guest session script is shipped in the APK and extracted to
 # /usr/local/bin/termub-desktop-session at install time. Stage it here as well
 # so (a) the smoke test below can run the *real* session instead of a copy of
@@ -289,9 +297,9 @@ fetch_xml() {
 # unavailable from the CI network. These are the exact XML documents this build
 # has already used successfully; keep them in sync with the URL variables above
 # if the upstream protocol versions change.
-SCREENCCOPY_XML_LOCAL="termub-assets/prebuilt/wlr-screencopy-unstable-v1.xml"
-VIRTUAL_POINTER_XML_LOCAL="termub-assets/prebuilt/wlr-virtual-pointer-unstable-v1.xml"
-VIRTUAL_KEYBOARD_XML_LOCAL="termub-assets/prebuilt/virtual-keyboard-unstable-v1.xml"
+SCREENCCOPY_XML_LOCAL="/tmp/wlr-screencopy-unstable-v1.xml"
+VIRTUAL_POINTER_XML_LOCAL="/tmp/wlr-virtual-pointer-unstable-v1.xml"
+VIRTUAL_KEYBOARD_XML_LOCAL="/tmp/virtual-keyboard-unstable-v1.xml"
 
 fetch_xml "${SCREENCCOPY_XML}" "${SCREENCCOPY_XML_LOCAL}" "wlr-screencopy"
 fetch_xml "${VIRTUAL_POINTER_XML}" "${VIRTUAL_POINTER_XML_LOCAL}" "wlr-virtual-pointer"
@@ -748,10 +756,15 @@ if ! grep -qE '^nameserver ' /rootfs/etc/resolv.conf 2>/dev/null \
 fi
 echo "  [docker] resolver: $(tr '\n' ' ' < /rootfs/etc/resolv.conf)"
 
-mkdir -p /rootfs/dev /rootfs/proc /rootfs/tmp /rootfs/sys
+mkdir -p /rootfs/dev /rootfs/proc /rootfs/tmp /rootfs/sys /rootfs/run
 chmod 1777 /rootfs/tmp
 mount --bind /dev /rootfs/dev 2>/dev/null || true
+mount -t proc proc /rootfs/proc 2>/dev/null || true
+mount -t sysfs sysfs /rootfs/sys 2>/dev/null || true
 
+for _xml in wlr-screencopy-unstable-v1.xml wlr-virtual-pointer-unstable-v1.xml virtual-keyboard-unstable-v1.xml; do
+  if [ -f "/bridge/${_xml}" ]; then cp "/bridge/${_xml}" "/rootfs/tmp/${_xml}"; fi
+done
 cp /bridge/termub-mir-bridge.c /rootfs/tmp/termub-mir-bridge.c
 cp /bridge/termub-mir-input-stub.cpp /rootfs/tmp/termub-mir-input-stub.cpp
 cp /bridge/version-script.map.in /rootfs/tmp/version-script.map.in
@@ -768,11 +781,19 @@ chmod 755 /rootfs/usr/local/bin/termub-desktop-session
 
 chroot /rootfs /bin/bash /tmp/termub-guest-provision.sh
 
+umount /rootfs/sys 2>/dev/null || true
+umount /rootfs/proc 2>/dev/null || true
 umount /rootfs/dev 2>/dev/null || true
 rm -f /rootfs/etc/resolv.conf /rootfs/tmp/termub-guest-provision.sh \
   /rootfs/tmp/termub-mir-input-stub.cpp /rootfs/tmp/version-script.map.in \
   /rootfs/tmp/termub-mir-eintr-shim.c /rootfs/tmp/termub-egl-probe.c \
-  /rootfs/tmp/termub-mir-bridge.c
+  /rootfs/tmp/termub-mir-bridge.c \
+  /rootfs/tmp/wlr-screencopy-unstable-v1.xml \
+  /rootfs/tmp/wlr-virtual-pointer-unstable-v1.xml \
+  /rootfs/tmp/virtual-keyboard-unstable-v1.xml
+# Make the tree readable for the unprivileged host user that repacks it.
+chmod -R a+rX /rootfs 2>/dev/null || true
+chmod 1777 /rootfs/tmp 2>/dev/null || true
 echo "  [docker] Desktop provisioning complete."
 OUTER_EOF
 

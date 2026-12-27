@@ -630,10 +630,20 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             // callback runs only after whatever install the branches below kicked off has finished,
             // so it is the correct place to mark the runtime ready and allow the first start.
             Runnable installDesktop = () -> {
-                mRuntimeReady = true;
-                Log.i(LOG_TAG, "Desktop runtime marked ready after "
-                    + (System.currentTimeMillis() - runtimeCheckStartedAt) + "ms");
-                syncSessionToSurface();
+                if (!TermuxInstaller.isDesktopHostOverlayCurrent(LomiriDesktopActivity.this)
+                        && TermuxInstaller.hasDesktopAssets(LomiriDesktopActivity.this)) {
+                    TermuxInstaller.installDesktopRuntime(LomiriDesktopActivity.this, () -> {
+                        mRuntimeReady = true;
+                        Log.i(LOG_TAG, "Desktop runtime marked ready after "
+                            + (System.currentTimeMillis() - runtimeCheckStartedAt) + "ms (overlay installed)");
+                        syncSessionToSurface();
+                    });
+                } else {
+                    mRuntimeReady = true;
+                    Log.i(LOG_TAG, "Desktop runtime marked ready after "
+                        + (System.currentTimeMillis() - runtimeCheckStartedAt) + "ms");
+                    syncSessionToSurface();
+                }
             };
 
             if (!runtimeInstalled && TermuxInstaller.hasTermUBAssets(this)) {
