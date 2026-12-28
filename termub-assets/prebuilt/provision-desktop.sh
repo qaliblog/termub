@@ -118,6 +118,23 @@ if [ ! -f "${SESSION_SCRIPT}" ]; then
 fi
 cp "${SESSION_SCRIPT}" "${STAGE_DIR}/termub-desktop-session"
 
+# Runtime overlay verified on the reference device: input/pointer shims, the
+# fake systemd user manager, the Lomiri QML visibility/placement fixes and the
+# root terminal config seed. Staged here so a freshly provisioned rootfs already
+# carries them, independent of the APK-side overlay install.
+DESKTOP_OVERLAY_DIR="${SCRIPT_DIR}/desktop-overlay"
+if [ -d "${DESKTOP_OVERLAY_DIR}" ]; then
+  for _ov in termub-fake-systemd.py termub-cursor-shim.so termub-udev-input-shim.so \
+             OrientedShell.qml Launcher.qml Stage.qml terminal.ubports.conf; do
+    if [ -f "${DESKTOP_OVERLAY_DIR}/${_ov}" ]; then
+      cp "${DESKTOP_OVERLAY_DIR}/${_ov}" "${STAGE_DIR}/"
+    fi
+  done
+  if [ -f "${DESKTOP_OVERLAY_DIR}/termub-mir-bridge" ]; then
+    cp "${DESKTOP_OVERLAY_DIR}/termub-mir-bridge" "${STAGE_DIR}/termub-mir-bridge.prebuilt"
+  fi
+fi
+
 cat > "${STAGE_DIR}/guest-provision.sh" << 'GUEST_EOF'
 #!/bin/bash
 # Runs INSIDE the Ubuntu ARM64 rootfs (chroot) under QEMU emulation.
@@ -223,7 +240,7 @@ if ! apt-get install -y --no-install-recommends \
   exit 1
 fi
 
-for extra_pkg in qtwayland5 fonts-dejavu-core fontconfig dbus-x11; do
+for extra_pkg in qtwayland5 fonts-dejavu-core fontconfig dbus-x11 python3-dbus python3-gi; do
   apt-get install -y --no-install-recommends "${extra_pkg}" || true
 done
 
@@ -775,11 +792,36 @@ chmod 755 /rootfs/tmp/termub-guest-provision.sh
 
 # The desktop session entry point belongs in the rootfs too; the APK installer
 # extracts the same script from the desktop assets over it.
-mkdir -p /rootfs/usr/local/bin
+mkdir -p /rootfs/usr/local/bin /rootfs/usr/local/lib \
+  /rootfs/usr/share/lomiri/Launcher /rootfs/usr/share/lomiri/Stage \
+  /rootfs/root/.config/terminal.ubports
 cp /bridge/termub-desktop-session /rootfs/usr/local/bin/termub-desktop-session
 chmod 755 /rootfs/usr/local/bin/termub-desktop-session
 
 chroot /rootfs /bin/bash /tmp/termub-guest-provision.sh
+
+# Desktop runtime overlay (shims, fake systemd user manager, Lomiri QML fixes,
+# terminal config seed). Installed AFTER the chroot because apt installs of
+# lomiri / lomiri-terminal-app overwrite the packaged QML files. The prebuilt
+# bridge wins over the in-guest compile, matching the verified device binary.
+mkdir -p /rootfs/usr/local/bin /rootfs/usr/local/lib \
+  /rootfs/usr/share/lomiri/Launcher /rootfs/usr/share/lomiri/Stage \
+  /rootfs/root/.config/terminal.ubports
+for _ov in termub-fake-systemd.py termub-cursor-shim.so; do
+  if [ -f "/bridge/${_ov}" ]; then
+    install -m 0755 "/bridge/${_ov}" "/rootfs/usr/local/bin/${_ov}"
+  fi
+done
+if [ -f /bridge/termub-udev-input-shim.so ]; then
+  install -m 0755 /bridge/termub-udev-input-shim.so /rootfs/usr/local/lib/termub-udev-input-shim.so
+fi
+[ -f /bridge/OrientedShell.qml ] && cp /bridge/OrientedShell.qml /rootfs/usr/share/lomiri/OrientedShell.qml
+[ -f /bridge/Launcher.qml ] && cp /bridge/Launcher.qml /rootfs/usr/share/lomiri/Launcher/Launcher.qml
+[ -f /bridge/Stage.qml ] && cp /bridge/Stage.qml /rootfs/usr/share/lomiri/Stage/Stage.qml
+[ -f /bridge/terminal.ubports.conf ] && cp /bridge/terminal.ubports.conf /rootfs/root/.config/terminal.ubports/terminal.ubports.conf
+if [ -f /bridge/termub-mir-bridge.prebuilt ]; then
+  install -m 0755 /bridge/termub-mir-bridge.prebuilt /rootfs/usr/local/bin/termub-mir-bridge
+fi
 
 umount /rootfs/sys 2>/dev/null || true
 umount /rootfs/proc 2>/dev/null || true
@@ -787,7 +829,7 @@ umount /rootfs/dev 2>/dev/null || true
 rm -f /rootfs/etc/resolv.conf /rootfs/tmp/termub-guest-provision.sh \
   /rootfs/tmp/termub-mir-input-stub.cpp /rootfs/tmp/version-script.map.in \
   /rootfs/tmp/termub-mir-eintr-shim.c /rootfs/tmp/termub-egl-probe.c \
-  /rootfs/tmp/termub-mir-bridge.c \
+  /rootfs/tmp/termub-mir-bridge.c /rootfs/tmp/termub-mir-bridge.prebuilt \
   /rootfs/tmp/wlr-screencopy-unstable-v1.xml \
   /rootfs/tmp/wlr-virtual-pointer-unstable-v1.xml \
   /rootfs/tmp/virtual-keyboard-unstable-v1.xml

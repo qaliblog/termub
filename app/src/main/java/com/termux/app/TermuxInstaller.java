@@ -911,6 +911,87 @@ public final class TermuxInstaller {
                         } catch (Exception e) {
                             Logger.logWarn(LOG_TAG, "No bundled guest etc overlay: " + e.getMessage());
                         }
+
+                        // Desktop overlay payload verified on the reference device:
+                        // the udev/libevdev pointer shim, the Qt cursor-position shim,
+                        // the fake systemd user manager used by the launcher app
+                        // launcher, and the QML visibility/placement fixes. Each is
+                        // installed on its own so one missing asset degrades to a
+                        // warning instead of aborting the whole overlay install.
+                        try {
+                            File fakeSystemd = new File(guestBinDir, "termub-fake-systemd.py");
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/local/bin/termub-fake-systemd.py", fakeSystemd);
+                            setExecutable(fakeSystemd);
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled fake systemd daemon (launcher apps may not start): "
+                                + e.getMessage());
+                        }
+
+                        try {
+                            File cursorShim = new File(guestBinDir, "termub-cursor-shim.so");
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/local/bin/termub-cursor-shim.so", cursorShim);
+                            setExecutable(cursorShim);
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled cursor shim: " + e.getMessage());
+                        }
+
+                        try {
+                            File udevShim = new File(ubuntuRoot, "usr/local/lib/termub-udev-input-shim.so");
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/local/lib/termub-udev-input-shim.so", udevShim);
+                            setExecutable(udevShim);
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled udev input shim: " + e.getMessage());
+                        }
+
+                        try {
+                            File lomiriDir = new File(ubuntuRoot, "usr/share/lomiri");
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/share/lomiri/OrientedShell.qml",
+                                new File(lomiriDir, "OrientedShell.qml"));
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/share/lomiri/Launcher/Launcher.qml",
+                                new File(lomiriDir, "Launcher/Launcher.qml"));
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/share/lomiri/Stage/Stage.qml",
+                                new File(lomiriDir, "Stage/Stage.qml"));
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled Lomiri QML overlay: " + e.getMessage());
+                        }
+
+                        // Root's terminal app config: the guest runs as root and the
+                        // terminal app otherwise demands an authentication dialog that
+                        // cannot be satisfied in this session. Seed it only when absent;
+                        // an existing config is only patched if it still asks for auth.
+                        try {
+                            File homeDir = new File(filesDir, "home");
+                            if (homeDir.isDirectory()) {
+                                File conf = new File(homeDir,
+                                    ".config/terminal.ubports/terminal.ubports.conf");
+                                boolean writeSeed = !conf.isFile();
+                                if (!writeSeed) {
+                                    byte[] existing = readFileBytes(conf);
+                                    String text = new String(existing, "UTF-8");
+                                    if (text.contains("authenticationRequired=true")) {
+                                        String patched = text.replace(
+                                            "authenticationRequired=true",
+                                            "authenticationRequired=false");
+                                        writeFileBytes(conf, patched.getBytes("UTF-8"));
+                                        Logger.logInfo(LOG_TAG,
+                                            "Patched terminal.ubports.conf authenticationRequired=false");
+                                    }
+                                }
+                                if (writeSeed) {
+                                    extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                        + "/guest/root/.config/terminal.ubports/terminal.ubports.conf",
+                                        conf);
+                                }
+                            }
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled terminal app config: " + e.getMessage());
+                        }
                     } else {
                         Logger.logWarn(LOG_TAG, "Ubuntu rootfs not present; desktop overlay partially installed");
                     }
@@ -1823,6 +1904,24 @@ public final class TermuxInstaller {
         if (file.exists()) {
             file.setExecutable(true, false);
             file.setReadable(true, false);
+        }
+    }
+
+    private static byte[] readFileBytes(File file) throws java.io.IOException {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(file);
+             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream()) {
+            byte[] buffer = new byte[4096];
+            int read;
+            while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+            return out.toByteArray();
+        }
+    }
+
+    private static void writeFileBytes(File file, byte[] data) throws java.io.IOException {
+        File parent = file.getParentFile();
+        if (parent != null) parent.mkdirs();
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
+            out.write(data);
         }
     }
 

@@ -86,6 +86,7 @@ public final class LomiriDesktopDisplay {
     public static final int INPUT_TYPE_TOUCH = 1;
     public static final int INPUT_TYPE_KEY = 2;
     public static final int INPUT_TYPE_TEXT = 3;
+    public static final int INPUT_TYPE_SCROLL = 4;
 
     public static final int TOUCH_ACTION_DOWN = 0;
     public static final int TOUCH_ACTION_MOVE = 1;
@@ -94,6 +95,7 @@ public final class LomiriDesktopDisplay {
     /** Linux input (evdev) button codes for pointer clicks, carried in a touch record's code. */
     public static final int POINTER_BUTTON_LEFT = 0x110;
     public static final int POINTER_BUTTON_RIGHT = 0x111;
+    public static final int POINTER_BUTTON_MIDDLE = 0x112;
 
     public static final int INPUT_RECORD_SIZE = 24;
 
@@ -515,8 +517,8 @@ public final class LomiriDesktopDisplay {
                most polls: report it only at the first poll and then rarely, instead of once per
                poll, which used to write hundreds of lines a second. */
             mUnchangedPolls++;
-            if (mUnchangedPolls == 1 || mUnchangedPolls == 300 || mUnchangedPolls == 3000) {
-                Log.w(LOG_TAG, "No new frame to present: the producer's sequence number is still "
+            if (mUnchangedPolls == 3000) {
+                Log.i(LOG_TAG, "No new frame to present: producer sequence number is still "
                     + seq + " after " + mUnchangedPolls + " polls");
             }
             return null;
@@ -716,6 +718,26 @@ public final class LomiriDesktopDisplay {
     /** Send a Unicode code point as text input. */
     public void sendText(int codePoint) {
         sendRecord(INPUT_TYPE_TEXT, 0, 0, 0, codePoint, 0);
+    }
+
+    /** Send a scroll wheel / two-finger scroll delta to the compositor pointer. */
+    public void sendScroll(int dx, int dy) {
+        if (dx == 0 && dy == 0) return;
+        sendRecord(INPUT_TYPE_SCROLL, 0, dx, dy, 0, 0);
+    }
+
+    /** Read the current guest startup stage written by termub-desktop-session, or empty string. */
+    public String getStartupStage() {
+        File parent = mFramebufferFile.getParentFile();
+        if (parent == null) return "";
+        File stageFile = new File(parent, "stage");
+        if (!stageFile.isFile()) return "";
+        try (BufferedReader reader = new BufferedReader(new FileReader(stageFile))) {
+            String line = reader.readLine();
+            return line == null ? "" : line.trim();
+        } catch (IOException ignored) {
+            return "";
+        }
     }
 
     private synchronized void sendRecord(int type, int action, int x, int y, int code, int modifiers) {

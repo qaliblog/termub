@@ -1158,6 +1158,9 @@ task prepareTermUBDesktopAssets {
 
         def hostDir = new File(desktopAssetsDir, 'host')
         def guestDir = new File(desktopAssetsDir, 'guest')
+        // Recreate the staged tree each run so files removed from the overlay do not
+        // linger in the APK from an older build.
+        if (desktopAssetsDir.exists()) desktopAssetsDir.deleteDir()
         hostDir.mkdirs()
         guestDir.mkdirs()
 
@@ -1182,18 +1185,49 @@ task prepareTermUBDesktopAssets {
             return
         }
 
+        // Guest runtime overlay: shims, fake systemd user manager, QML placement/launcher
+        // fixes and the terminal app's root-login seed. Staged beside the session script
+        // so one overlay install brings the device to the state verified on hardware.
+        def overlayDir = new File(rootDir, 'termub-assets/prebuilt/desktop-overlay')
+        def guestOverlayFiles = [
+            'termub-mir-bridge'        : 'termub-mir-bridge',
+            'termub-fake-systemd.py'   : 'usr/local/bin/termub-fake-systemd.py',
+            'termub-cursor-shim.so'    : 'usr/local/bin/termub-cursor-shim.so',
+            'termub-udev-input-shim.so': 'usr/local/lib/termub-udev-input-shim.so',
+            'OrientedShell.qml'        : 'usr/share/lomiri/OrientedShell.qml',
+            'Launcher.qml'             : 'usr/share/lomiri/Launcher/Launcher.qml',
+            'Stage.qml'                : 'usr/share/lomiri/Stage/Stage.qml',
+            'terminal.ubports.conf'    : 'root/.config/terminal.ubports/terminal.ubports.conf',
+        ]
+        def stagedOverlayFiles = []
+        guestOverlayFiles.each { String srcName, String destRel ->
+            def src = new File(overlayDir, srcName)
+            if (!src.exists()) {
+                logger.quiet('  [desktop] no overlay ' + srcName + '; skipped')
+                return
+            }
+            def dest = new File(guestDir, destRel)
+            dest.parentFile.mkdirs()
+            java.nio.file.Files.copy(src.toPath(), dest.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            stagedOverlayFiles << dest
+            logger.quiet('  [desktop] overlay ' + srcName + ' -> ' + dest.absolutePath)
+        }
+
         // The version is content-addressed on top of TERMUB_VERSION: the installer compares it
         // with what it recorded in its marker and re-installs the overlay when they differ
         // (TermuxInstaller.isDesktopHostOverlayCurrent). A fixed version meant that every APK
         // upgrade kept the guest session script it had installed first, and none of the desktop
         // fixes ever reached the device.
-        def sha256 = { File f ->
-            def md = java.security.MessageDigest.getInstance('SHA-256')
+        // Hash every staged file into one digest; take(24) on the first file's hex would
+        // ignore changes to every later file and keep the marker version unchanged.
+        def md = java.security.MessageDigest.getInstance('SHA-256')
+        ([new File(configDir, 'termub-desktop'), new File(configDir, 'termub-desktop-session')]
+            + stagedOverlayFiles).each { File f ->
             md.update(f.bytes)
-            md.digest().encodeHex().toString()
+            md.update((byte) 0)
         }
-        def fingerprint = (sha256(new File(configDir, 'termub-desktop'))
-            + sha256(new File(configDir, 'termub-desktop-session'))).take(24)
+        def fingerprint = md.digest().encodeHex().toString().take(24)
         def version = (project.findProperty('TERMUB_VERSION') ?: '0.1.0') + '+' + fingerprint
         def versionFile = new File(desktopAssetsDir, 'termub-desktop-version.json')
         versionFile.text = '{\n' +

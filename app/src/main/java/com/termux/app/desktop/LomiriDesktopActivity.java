@@ -20,6 +20,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 import com.termux.shared.termux.shell.command.runner.terminal.TermuxSession;
 
@@ -183,6 +184,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     private LomiriDesktopDisplay mDisplay;
     private LomiriDesktopView mDesktopSurface;
     private ExtraKeysView mExtraKeysView;
+    private boolean mSoftKeyboardVisible;
     private TermuxAppSharedProperties mProperties;
     private TermuxAppSharedPreferences mPreferences;
     private float mDefaultExtraKeysRowHeightPx;
@@ -338,6 +340,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
         mDesktopSurface = findViewById(R.id.lomiri_desktop_surface);
         mDesktopSurface.setDisplay(mDisplay);
+        mDesktopSurface.requestFocus();
 
         // The guest renders at exactly the size of this view, and a rotation changes it. The
         // configuration callback is delivered *before* the new layout, so reading the view size
@@ -391,7 +394,18 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         LomiriDesktopExtraKeys client = new LomiriDesktopExtraKeys(mDisplay, new LomiriDesktopExtraKeys.SpecialKeyHandler() {
             @Override
             public void onToggleSoftKeyboard() {
-                // The desktop consumes the hardware/virtual keyboard; nothing to toggle here.
+                InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (imm == null || mDesktopSurface == null) return;
+                if (mSoftKeyboardVisible) {
+                    imm.hideSoftInputFromWindow(mDesktopSurface.getWindowToken(), 0);
+                    mSoftKeyboardVisible = false;
+                } else {
+                    mDesktopSurface.requestFocus();
+                    if (!imm.showSoftInput(mDesktopSurface, InputMethodManager.SHOW_IMPLICIT)) {
+                        imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0);
+                    }
+                    mSoftKeyboardVisible = true;
+                }
             }
 
             @Override
@@ -731,7 +745,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
      * how the frame is letterboxed, because a restart costs the whole guest come-up.
      */
     private void syncSessionToSurface() {
-        if (isFinishing() || mDisplay == null) return;
+        if (isFinishing() || mDisplay == null || mRestartInProgress) return;
         if (mTermuxService == null || !mRuntimeReady) {
             // Not yet possible (the service is still connecting, the bootstrap/rootfs check is
             // still running) - starting a session now would fail (no interpreter yet) and an
@@ -815,6 +829,13 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         }
 
         if (started) {
+            if (!mDisplay.hasInputClient()) {
+                Log.w(LOG_TAG, "Desktop orientation changed (" + mSessionGeometryWidth + "x"
+                    + mSessionGeometryHeight + " -> " + gw + "x" + gh
+                    + ") with no input bridge connected; restarting desktop directly");
+                restartSession(gw, gh);
+                return;
+            }
             Log.i(LOG_TAG, "Desktop orientation changed (" + mSessionGeometryWidth + "x"
                 + mSessionGeometryHeight + " -> " + gw + "x" + gh
                 + "); rotating the compositor output");
@@ -1041,6 +1062,32 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             mOverlayInstallRequested = false;
             syncSessionToSurface();
         });
+    }
+
+    /**
+     * Forward hardware/Android key events (physical keyboards, remotes, adb input keyevent) into
+     * the guest. Back is left to Android so the desktop can still be closed. Modifier keys are
+     * skipped here: their state arrives as metaState on the key event they modify, which the
+     * bridge applies around that key.
+     */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event != null && mDisplay != null) {
+            int action = event.getAction();
+            int keyCode = event.getKeyCode();
+            if ((action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP)
+                    && keyCode != KeyEvent.KEYCODE_BACK
+                    && !DesktopKeyMap.isModifierKey(keyCode)) {
+                int evdev = DesktopKeyMap.toEvdev(keyCode);
+                if (evdev > 0) {
+                    int mods = DesktopKeyMap.modifiersFromMetaState(event.getMetaState());
+                    if (DesktopKeyMap.needsShift(keyCode)) mods |= DesktopKeyMap.MOD_SHIFT;
+                    mDisplay.sendKey(action == KeyEvent.ACTION_DOWN, evdev, mods);
+                    return true;
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     @Override

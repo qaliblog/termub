@@ -1,0 +1,687 @@
+#!/usr/bin/env python3
+# termub-fake-systemd.py - minimal systemd *user* manager for the TermUB guest.
+#
+# Lomiri in Staged/Windowed usage mode only shows applications it knows about
+# through lomiri-app-launch (LAL), and LAL discovers/starts apps by talking to a
+# systemd user manager on the session bus (org.freedesktop.systemd1).  The proot
+# guest has no systemd, so this daemon implements the small subset of the
+# systemd D-Bus API LAL uses: Manager.Subscribe/ListUnits/GetUnit/LoadUnit/
+# StartUnit/StopUnit/ResetFailedUnit/StartTransientUnit, the transient units it
+# creates (with Unit and Service properties), cgroup PID files under
+# LOMIRI_APP_LAUNCH_SYSTEMD_CGROUP_ROOT and lifecycle signals.
+
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+BUS_NAME = "org.freedesktop.systemd1"
+MANAGER_PATH = "/org/freedesktop/systemd1"
+MANAGER_IFACE = "org.freedesktop.systemd1.Manager"
+UNIT_IFACE = "org.freedesktop.systemd1.Unit"
+SERVICE_IFACE = "org.freedesktop.systemd1.Service"
+PROPS_IFACE = dbus.PROPERTIES_IFACE
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", "/run/termub/runtime")
+LOG_PATH = os.path.join(RUNTIME_DIR, "fake-systemd.log")
+WAYLAND_HINT = os.path.join(RUNTIME_DIR, "termub-lomiri-wayland")
+CGROUP_ROOT = os.environ.get(
+    "LOMIRI_APP_LAUNCH_SYSTEMD_CGROUP_ROOT", "/run/termub/cgroup"
+)
+
+_log_file = None
+
+
+def log(msg):
+    global _log_file
+    line = "[%s] %s" % (time.strftime("%H:%M:%S"), msg)
+    try:
+        if _log_file is None:
+            _log_file = open(LOG_PATH, "a", buffering=1)
+        _log_file.write(line + "\n")
+        _log_file.flush()
+    except Exception:
+        pass
+
+
+def esc_path(name):
+    """systemd-style escaping: keep [A-Za-z0-9], encode everything else."""
+    out = []
+    for ch in name:
+        if ch.isalnum():
+            out.append(ch)
+        else:
+            out.append("_%02x" % ord(ch))
+    return "".join(out) or "_"
+
+
+def lomiri_wayland_socket():
+    """Pick the Wayland socket of Lomiri's own Mir server (not the outer one)."""
+    try:
+        with open(WAYLAND_HINT) as f:
+            name = f.read().strip()
+        if name:
+            return name
+    except OSError:
+        pass
+    try:
+        names = sorted(
+            n
+            for n in os.listdir(RUNTIME_DIR)
+            if n.startswith("wayland-") and not n.endswith(".lock")
+        )
+    except OSError:
+        names = []
+    # outer Mir server owns wayland-0; Lomiri's socket takes the next name.
+    for n in names:
+        if n != "wayland-0":
+            return n
+    if names:
+        return names[0]
+    return "wayland-1"
+
+
+def normalize_exec(exec_start):
+    """Return argv for ExecStart, stripping the AppArmor aa-exec wrapper."""
+    path, argv = exec_start[0], list(exec_start[1])
+    if not argv:
+        argv = [path]
+    base = os.path.basename(argv[0])
+    if base == "aa-exec" or os.path.basename(path) == "aa-exec":
+        rest = argv[1:]
+        # aa-exec [-p profile] [-P profile] [--] command...
+        i = 0
+        while i < len(rest):
+            if rest[i] in ("-p", "-P", "-n", "-f"):
+                i += 2
+                continue
+            if rest[i] == "--":
+                i += 1
+                break
+            if rest[i].startswith("-"):
+                i += 1
+                continue
+            break
+        if i < len(rest):
+            argv = rest[i:]
+            path = argv[0]
+    exe = path if os.path.isabs(path) else (shutil.which(path) or path)
+    if not os.path.exists(exe):
+        found = shutil.which(argv[0])
+        if found:
+            exe = found
+    return [exe] + argv[1:]
+
+
+class UnitObject(dbus.service.Object):
+    def __init__(self, bus, path, manager, name):
+        super().__init__(bus, path)
+        self.manager = manager
+        self.name = name
+        self.path = path
+        self.description = name
+        self.active_state = "inactive"
+        self.sub_state = "dead"
+        self.result = ""
+        self.main_pid = 0
+        self.control_group = ""
+        self.exec_start = []
+        self.environment = []
+        self.working_directory = ""
+        self.unit_type = "simple"
+        self.following = ""
+        self.removed = False
+        self.proc = None
+
+    # ---- properties -------------------------------------------------------
+    def unit_props(self):
+        return {
+            "Id": dbus.String(self.name),
+            "Names": dbus.Array([dbus.String(self.name)], signature="s"),
+            "LoadState": dbus.String("loaded"),
+            "ActiveState": dbus.String(self.active_state),
+            "SubState": dbus.String(self.sub_state),
+            "Description": dbus.String(self.description),
+            "Following": dbus.String(self.following),
+            "FragmentPath": dbus.String(""),
+            "UnitFileState": dbus.String(""),
+        }
+
+    def service_props(self):
+        return {
+            "MainPID": dbus.UInt32(self.main_pid),
+            "ControlGroup": dbus.String(self.control_group),
+            "Result": dbus.String(self.result),
+            "ExecStart": dbus.Array(
+                [
+                    dbus.Struct(
+                        (
+                            dbus.String(es[0]),
+                            dbus.Array([dbus.String(a) for a in es[1]], signature="s"),
+                            dbus.Boolean(es[2]),
+                        ),
+                        signature="sasb",
+                    )
+                    for es in self.exec_start
+                ],
+                signature="(sasb)",
+            ),
+            "Environment": dbus.Array(
+                [dbus.String(e) for e in self.environment], signature="s"
+            ),
+            "Type": dbus.String(self.unit_type),
+            "WorkingDirectory": dbus.String(self.working_directory),
+            "RemainAfterExit": dbus.Boolean(False),
+        }
+
+    def all_props(self, iface=None):
+        if iface == UNIT_IFACE:
+            return self.unit_props()
+        if iface == SERVICE_IFACE:
+            return self.service_props()
+        d = {}
+        d.update(self.unit_props())
+        d.update(self.service_props())
+        return d
+
+    def get_prop(self, iface, prop):
+        props = self.all_props(iface)
+        if prop in props:
+            return props[prop]
+        raise dbus.exceptions.DBusException(
+            "Unknown property %s on %s" % (prop, iface),
+            name="org.freedesktop.DBus.Error.InvalidArgs",
+        )
+
+    @dbus.service.method(PROPS_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, iface, prop):
+        return self.get_prop(str(iface), str(prop))
+
+    @dbus.service.method(PROPS_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, iface):
+        return dbus.Dictionary(
+            {dbus.String(k): v for k, v in self.all_props(str(iface)).items()},
+            signature="sv",
+        )
+
+    @dbus.service.method(PROPS_IFACE, in_signature="ssv", out_signature="")
+    def Set(self, iface, prop, value):
+        raise dbus.exceptions.DBusException(
+            "Property %s is read-only" % prop,
+            name="org.freedesktop.DBus.Error.PropertyReadOnly",
+        )
+
+    @dbus.service.signal(PROPS_IFACE, signature="sa{sv}as")
+    def PropertiesChanged(self, iface, changed, invalidated):
+        pass
+
+    def emit_props_changed(self, iface, changed):
+        self.PropertiesChanged(
+            dbus.String(iface),
+            dbus.Dictionary(
+                {dbus.String(k): v for k, v in changed.items()}, signature="sv"
+            ),
+            dbus.Array([], signature="s"),
+        )
+
+
+class Manager(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, MANAGER_PATH)
+        self.bus = bus
+        self.units = {}
+        self.jobs = {}
+        self.next_job = 1
+
+    # ---- signals ----------------------------------------------------------
+    @dbus.service.signal(MANAGER_IFACE, signature="b")
+    def Reloading(self, active):
+        pass
+
+    @dbus.service.signal(MANAGER_IFACE, signature="so")
+    def UnitNew(self, name, path):
+        pass
+
+    @dbus.service.signal(MANAGER_IFACE, signature="so")
+    def UnitRemoved(self, name, path):
+        pass
+
+    @dbus.service.signal(MANAGER_IFACE, signature="uos")
+    def JobNew(self, job_id, job_path, unit_name):
+        pass
+
+    @dbus.service.signal(MANAGER_IFACE, signature="uoss")
+    def JobRemoved(self, job_id, job_path, unit_name, result):
+        pass
+
+    # ---- helpers ----------------------------------------------------------
+    def _err(self, name, msg):
+        raise dbus.exceptions.DBusException(msg, name=name)
+
+    def _unit_tuple(self, unit):
+        return (
+            dbus.String(unit.name),
+            dbus.String(unit.description),
+            dbus.String("loaded"),
+            dbus.String(unit.active_state),
+            dbus.String(unit.sub_state),
+            dbus.String(unit.following),
+            dbus.ObjectPath(unit.path),
+            dbus.UInt32(0),
+            dbus.String(""),
+            dbus.ObjectPath("/"),
+        )
+
+    def _new_job(self, unit_name):
+        jid = self.next_job
+        self.next_job += 1
+        jpath = "/org/freedesktop/systemd1/job/%d" % jid
+        self.JobNew(dbus.UInt32(jid), dbus.ObjectPath(jpath), dbus.String(unit_name))
+        return jid, jpath
+
+    def _finish_job(self, jid, jpath, unit_name, result="done"):
+        self.JobRemoved(
+            dbus.UInt32(jid),
+            dbus.ObjectPath(jpath),
+            dbus.String(unit_name),
+            dbus.String(result),
+        )
+
+    # ---- Manager API ------------------------------------------------------
+    @dbus.service.method(MANAGER_IFACE, in_signature="", out_signature="")
+    def Subscribe(self):
+        log("Subscribe()")
+        return None
+
+    @dbus.service.method(MANAGER_IFACE, in_signature="", out_signature="a(ssssssouso)")
+    def ListUnits(self):
+        log("ListUnits() -> %d units" % len(self.units))
+        return dbus.Array(
+            [self._unit_tuple(u) for u in self.units.values()],
+            signature="(ssssssouso)",
+        )
+
+    @dbus.service.method(MANAGER_IFACE, in_signature="s", out_signature="o")
+    def GetUnit(self, name):
+        name = str(name)
+        unit = self.units.get(name)
+        log("GetUnit(%s) -> %s" % (name, unit.path if unit else "NoSuchUnit"))
+        if unit is None:
+            self._err(
+                "org.freedesktop.systemd1.NoSuchUnit",
+                "Unit %s not loaded." % name,
+            )
+        return dbus.ObjectPath(unit.path)
+
+    @dbus.service.method(MANAGER_IFACE, in_signature="s", out_signature="o")
+    def LoadUnit(self, name):
+        return self.GetUnit(name)
+
+    @dbus.service.method(MANAGER_IFACE, in_signature="ss", out_signature="o")
+    def StartUnit(self, name, mode):
+        name = str(name)
+        unit = self.units.get(name)
+        if unit is None:
+            self._err(
+                "org.freedesktop.systemd1.NoSuchUnit",
+                "Unit %s not loaded." % name,
+            )
+        log("StartUnit(%s, %s)" % (name, str(mode)))
+        jid, jpath = self._new_job(name)
+        GLib.idle_add(self._complete_noop_job, jid, jpath, name)
+        return dbus.ObjectPath(jpath)
+
+    @dbus.service.method(MANAGER_IFACE, in_signature="ss", out_signature="o")
+    def StopUnit(self, name, mode):
+        name = str(name)
+        unit = self.units.get(name)
+        if unit is None:
+            self._err(
+                "org.freedesktop.systemd1.NoSuchUnit",
+                "Unit %s not loaded." % name,
+            )
+        log("StopUnit(%s, %s) main_pid=%d" % (name, str(mode), unit.main_pid))
+        jid, jpath = self._new_job(name)
+        GLib.idle_add(self._do_stop, unit, jid, jpath)
+        return dbus.ObjectPath(jpath)
+
+    @dbus.service.method(MANAGER_IFACE, in_signature="s", out_signature="")
+    def ResetFailedUnit(self, name):
+        name = str(name)
+        log("ResetFailedUnit(%s)" % name)
+        unit = self.units.get(name)
+        if unit is not None and unit.active_state == "failed":
+            unit.active_state = "inactive"
+            unit.sub_state = "dead"
+            unit.result = ""
+            unit.emit_props_changed(
+                UNIT_IFACE,
+                {
+                    "ActiveState": dbus.String("inactive"),
+                    "SubState": dbus.String("dead"),
+                },
+            )
+        return None
+
+    @dbus.service.method(MANAGER_IFACE, in_signature="ssa(sv)a(sa(sv))",
+                         out_signature="o")
+    def StartTransientUnit(self, name, mode, properties, aux):
+        name = str(name)
+        if name in self.units:
+            log("StartTransientUnit(%s) -> UnitExists" % name)
+            self._err(
+                "org.freedesktop.systemd1.UnitExists",
+                "Unit %s already exists." % name,
+            )
+        props = {}
+        for item in properties:
+            key = str(item[0])
+            val = item[1]
+            props[key] = val
+            try:
+                log("  prop %s = %r (type %s)" % (key, val, type(val).__name__))
+            except Exception:
+                pass
+        log("StartTransientUnit(%s, mode=%s)" % (name, str(mode)))
+
+        upath = "/org/freedesktop/systemd1/unit/" + esc_path(name)
+        unit = UnitObject(self.bus, upath, self, name)
+        unit.description = str(props.get("Description", name))
+        if "WorkingDirectory" in props:
+            unit.working_directory = str(props["WorkingDirectory"])
+        if "Type" in props:
+            unit.unit_type = str(props["Type"])
+        if "Environment" in props:
+            try:
+                unit.environment = [str(e) for e in props["Environment"]]
+            except Exception:
+                unit.environment = []
+        if "ExecStart" in props:
+            try:
+                for es in props["ExecStart"]:
+                    path = str(es[0])
+                    argv = [str(a) for a in es[1]]
+                    ignore = bool(es[2])
+                    unit.exec_start.append((path, argv, ignore))
+            except Exception as exc:
+                log("  WARNING: failed to parse ExecStart: %s" % exc)
+        if not unit.exec_start:
+            log("  ERROR: no ExecStart property; cannot spawn %s" % name)
+        unit.active_state = "activating"
+        unit.sub_state = "start"
+        unit.result = ""
+        unit.control_group = "/lal/" + esc_path(name)
+        self.units[name] = unit
+
+        jid, jpath = self._new_job(name)
+        GLib.idle_add(self._start_unit, unit, jid, jpath)
+        return dbus.ObjectPath(jpath)
+
+    # ---- lifecycle --------------------------------------------------------
+    def _complete_noop_job(self, jid, jpath, name):
+        self._finish_job(jid, jpath, name)
+        return False
+
+    def _write_cgroup_pid(self, unit, pid):
+        cg_dir = os.path.join(CGROUP_ROOT, unit.control_group.lstrip("/"))
+        try:
+            os.makedirs(cg_dir, exist_ok=True)
+            for fname in ("tasks", "cgroup.procs"):
+                with open(os.path.join(cg_dir, fname), "w") as f:
+                    f.write("%d\n" % pid)
+            log("wrote cgroup pid %d to %s" % (pid, cg_dir))
+        except Exception as exc:
+            log("ERROR writing cgroup pid files under %s: %s" % (cg_dir, exc))
+
+    def _has_live_unit(self):
+        for u in self.units.values():
+            if u.main_pid and u.active_state in ("active", "activating"):
+                return True
+        return False
+
+    def _start_unit(self, unit, jid, jpath):
+        if unit.removed:
+            self._finish_job(jid, jpath, unit.name, "failed")
+            return False
+        argv = []
+        if unit.exec_start:
+            try:
+                argv = normalize_exec(unit.exec_start[0])
+            except Exception as exc:
+                log("ERROR normalising ExecStart: %s" % exc)
+        log("starting %s argv=%r" % (unit.name, argv))
+        if not argv:
+            unit.active_state = "failed"
+            unit.sub_state = "failed"
+            unit.result = "exec-failed"
+            unit.emit_props_changed(
+                SERVICE_IFACE, {"Result": dbus.String("exec-failed")}
+            )
+            self._finish_job(jid, jpath, unit.name, "failed")
+            return False
+
+        env = dict(os.environ)
+        env.pop("LD_PRELOAD", None)
+        # sensible defaults for a Qt Wayland client inside the guest
+        env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        env["XDG_RUNTIME_DIR"] = RUNTIME_DIR
+        env["QT_QPA_PLATFORM"] = "wayland"
+        env["QSG_RENDER_LOOP"] = "basic"
+        env["QT_ENABLE_HIGHDPI_SCALING"] = "0"
+        env["GRID_UNIT_PX"] = "4"
+        env.setdefault("TERM", "xterm-256color")
+        env.setdefault("SHELL", "/bin/bash")
+        env.setdefault("LANG", "en_US.UTF-8")
+        for entry in unit.environment:
+            if "=" in entry:
+                k, v = entry.split("=", 1)
+                env[k] = v
+            else:
+                env[entry] = ""
+        wl = lomiri_wayland_socket()
+        env["WAYLAND_DISPLAY"] = wl
+        env["QT_QPA_PLATFORM"] = "wayland"
+        log("  env WAYLAND_DISPLAY=%s APP_ID=%s" % (wl, env.get("APP_ID", "")))
+
+        logpath = os.path.join(RUNTIME_DIR, "app-%s.log" % esc_path(unit.name))
+        cwd = unit.working_directory or None
+        if cwd and not os.path.isdir(cwd):
+            log("  working directory %s missing, using /" % cwd)
+            cwd = "/"
+        try:
+            logf = open(logpath, "ab", buffering=0)
+            proc = subprocess.Popen(
+                argv,
+                env=env,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+            logf.close()
+        except Exception as exc:
+            log("ERROR spawning %r: %s" % (argv, exc))
+            unit.active_state = "failed"
+            unit.sub_state = "failed"
+            unit.result = "exec-failed"
+            unit.emit_props_changed(
+                SERVICE_IFACE, {"Result": dbus.String("exec-failed")}
+            )
+            self.UnitNew(dbus.String(unit.name), dbus.ObjectPath(unit.path))
+            self._finish_job(jid, jpath, unit.name, "failed")
+            return False
+
+        unit.proc = proc
+        unit.main_pid = proc.pid
+        unit.active_state = "active"
+        unit.sub_state = "running"
+        unit.result = "success"
+        self._write_cgroup_pid(unit, proc.pid)
+        log("spawned %s pid=%d log=%s" % (unit.name, proc.pid, logpath))
+        self.UnitNew(dbus.String(unit.name), dbus.ObjectPath(unit.path))
+        self._finish_job(jid, jpath, unit.name)
+        GLib.timeout_add(200, self._poll_unit, unit)
+        return False
+
+    def _poll_unit(self, unit):
+        if unit.removed:
+            return False
+        if unit.proc is None:
+            return False
+        rc = unit.proc.poll()
+        if rc is None:
+            # keep watching (cheap); children may also exit with parent
+            if unit.control_group:
+                self._refresh_cgroup_pids(unit)
+            return True
+        self._on_unit_exit(unit, rc)
+        return False
+
+    def _refresh_cgroup_pids(self, unit):
+        # Keep the PID list current for apps that fork helpers.
+        cg_dir = os.path.join(CGROUP_ROOT, unit.control_group.lstrip("/"))
+        try:
+            pids = set()
+            out = subprocess.run(
+                ["ps", "-A", "-o", "pid=,ppid="],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            ).stdout
+            children = {}
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    children.setdefault(int(parts[1]), []).append(int(parts[0]))
+            stack = [unit.main_pid]
+            while stack:
+                p = stack.pop()
+                if p in pids:
+                    continue
+                pids.add(p)
+                stack.extend(children.get(p, []))
+            if pids:
+                for fname in ("tasks", "cgroup.procs"):
+                    with open(os.path.join(cg_dir, fname), "w") as f:
+                        for p in sorted(pids):
+                            f.write("%d\n" % p)
+        except Exception:
+            pass
+
+    def _on_unit_exit(self, unit, rc):
+        if unit.removed:
+            return
+        result = "success" if rc == 0 else "exit-code"
+        unit.main_pid = 0
+        unit.result = result
+        if rc == 0:
+            unit.active_state = "inactive"
+            unit.sub_state = "dead"
+        else:
+            unit.active_state = "failed"
+            unit.sub_state = "failed"
+        log("unit %s exited rc=%s result=%s" % (unit.name, rc, result))
+        unit.emit_props_changed(
+            UNIT_IFACE,
+            {
+                "ActiveState": dbus.String(unit.active_state),
+                "SubState": dbus.String(unit.sub_state),
+            },
+        )
+        unit.emit_props_changed(
+            SERVICE_IFACE,
+            {
+                "Result": dbus.String(result),
+                "MainPID": dbus.UInt32(0),
+            },
+        )
+        GLib.timeout_add(250, self._remove_unit, unit)
+
+    def _remove_unit(self, unit):
+        if unit.removed:
+            return False
+        unit.removed = True
+        if self.units.get(unit.name) is unit:
+            del self.units[unit.name]
+        log("removing unit %s" % unit.name)
+        self.UnitRemoved(dbus.String(unit.name), dbus.ObjectPath(unit.path))
+        try:
+            unit.remove_from_connection()
+        except Exception:
+            pass
+        return False
+
+    def _do_stop(self, unit, jid, jpath):
+        if unit.proc is not None and unit.proc.poll() is None:
+            log("StopUnit: terminating pid=%d" % unit.proc.pid)
+            try:
+                os.killpg(os.getpgid(unit.proc.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    unit.proc.terminate()
+                except Exception:
+                    pass
+            GLib.timeout_add(1500, self._force_kill, unit)
+        self._finish_job(jid, jpath, unit.name)
+        return False
+
+    def _force_kill(self, unit):
+        if unit.proc is not None and unit.proc.poll() is None:
+            log("StopUnit: SIGKILL pid=%d" % unit.proc.pid)
+            try:
+                os.killpg(os.getpgid(unit.proc.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    unit.proc.kill()
+                except Exception:
+                    pass
+        return False
+
+
+def main():
+    os.makedirs(RUNTIME_DIR, exist_ok=True)
+    os.makedirs(CGROUP_ROOT, exist_ok=True)
+    log("starting fake systemd user manager pid=%d cgroup_root=%s" % (os.getpid(), CGROUP_ROOT))
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    try:
+        name = dbus.service.BusName(BUS_NAME, bus, do_not_queue=True)
+    except dbus.exceptions.NameExistsException:
+        log("ERROR: %s already owned on this bus; exiting" % BUS_NAME)
+        return 1
+    manager = Manager(bus)
+    loop = GLib.MainLoop()
+
+    def _quit(*_args):
+        log("signal received, quitting")
+        loop.quit()
+
+    signal.signal(signal.SIGTERM, _quit)
+    signal.signal(signal.SIGINT, _quit)
+    try:
+        from gi.repository import GLibUnix
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: loop.quit() or False)
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: loop.quit() or False)
+    except Exception:
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: loop.quit() or False)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: loop.quit() or False)
+    log("ready as %s on %s" % (BUS_NAME, MANAGER_PATH))
+    try:
+        loop.run()
+    finally:
+        log("exiting")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

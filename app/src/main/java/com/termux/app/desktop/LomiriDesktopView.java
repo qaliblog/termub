@@ -8,10 +8,16 @@ import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.SystemClock;
+import android.text.Editable;
+import android.text.InputType;
 import android.util.AttributeSet;
 import android.util.Log;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -221,6 +227,23 @@ public final class LomiriDesktopView extends View {
     private final Paint mMenuPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint mMenuTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
+    /** Pre-allocated cursor path/paints so onDraw() never allocates per frame. */
+    private final android.graphics.Path mCursorPath = new android.graphics.Path();
+    private final Paint mCursorFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint mCursorStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint mStagePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    /** Active button currently held down on the guest pointer (0 = none). */
+    private int mHeldButton;
+    /** Two-finger scroll tracking state. */
+    private boolean mTwoFingerScroll;
+    private float mScrollLastX;
+    private float mScrollLastY;
+    private float mScrollRemainderX;
+    private float mScrollRemainderY;
+    /** Last known mouse button mask from onGenericMotionEvent() / onTouchEvent() for physical mice. */
+    private int mLastMouseButtons;
+
     /** True once a frame has reached the screen; the notice is only for the time before that. */
     private volatile boolean mFrameShown;
     private final long mStartedAt = SystemClock.elapsedRealtime();
@@ -266,6 +289,15 @@ public final class LomiriDesktopView extends View {
         mMenuItemHeightPx = MENU_ITEM_HEIGHT_DP * density;
         mTapSlopPx = TAP_SLOP_DP * density;
         mMenuTextPaint.setTextSize(MENU_TEXT_DP * density);
+        mCursorFillPaint.setColor(Color.WHITE);
+        mCursorFillPaint.setStyle(Paint.Style.FILL);
+        mCursorStrokePaint.setColor(Color.BLACK);
+        mCursorStrokePaint.setStyle(Paint.Style.STROKE);
+        mCursorStrokePaint.setStrokeWidth(1.5f * density);
+        mCursorStrokePaint.setStrokeJoin(Paint.Join.ROUND);
+        mStagePaint.setColor(0xDDFFFFFF);
+        mStagePaint.setTextAlign(Paint.Align.CENTER);
+        mStagePaint.setTextSize(14f * density);
     }
 
     @Override
@@ -281,8 +313,19 @@ public final class LomiriDesktopView extends View {
         // The handle keeps its position across a return to the desktop: it is the user's
         // placement, not a per-attach default. Only the open menu is dismissed.
         mMenuVisible = false;
+        releaseHeldButtonIfNeeded();
         stopRenderThread();
         super.onDetachedFromWindow();
+    }
+
+    private void releaseHeldButtonIfNeeded() {
+        int button = mHeldButton;
+        if (button == 0) return;
+        mHeldButton = 0;
+        LomiriDesktopDisplay display = mDisplay;
+        if (display != null && display.hasInputClient()) {
+            display.sendTouch(LomiriDesktopDisplay.TOUCH_ACTION_UP, mPointerX, mPointerY, button);
+        }
     }
 
     @Override
@@ -496,6 +539,12 @@ public final class LomiriDesktopView extends View {
         canvas.drawArc(cx - radius, cy - radius, cx + radius, cy + radius,
             start, 100f, false, mSpinnerPaint);
 
+        LomiriDesktopDisplay display = mDisplay;
+        String stage = (display != null) ? display.getStartupStage() : "";
+        if (!stage.isEmpty() && !"Ready".equals(stage)) {
+            canvas.drawText(stage, cx, cy + radius + 28f * density, mStagePaint);
+        }
+
         postInvalidateDelayed(16);
     }
 
@@ -686,6 +735,64 @@ public final class LomiriDesktopView extends View {
     // ---------------------------------------------------------------- input
 
     @Override
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if (!event.isFromSource(android.view.InputDevice.SOURCE_CLASS_POINTER)) {
+            return super.onGenericMotionEvent(event);
+        }
+        LomiriDesktopDisplay display = mDisplay;
+        if (display == null || !display.hasInputClient()) return super.onGenericMotionEvent(event);
+
+        int action = event.getActionMasked();
+        switch (action) {
+            case MotionEvent.ACTION_HOVER_MOVE:
+                movePointerTo(display, event.getX(), event.getY());
+                return true;
+            case MotionEvent.ACTION_SCROLL: {
+                float vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+                float hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
+                // Invert Y to match Wayland scroll direction (wheel up -> negative delta).
+                int dy = Math.round(-vScroll * 15f);
+                int dx = Math.round(hScroll * 15f);
+                if (dx != 0 || dy != 0) display.sendScroll(dx, dy);
+                return true;
+            }
+            case MotionEvent.ACTION_BUTTON_PRESS:
+            case MotionEvent.ACTION_BUTTON_RELEASE: {
+                movePointerTo(display, event.getX(), event.getY());
+                int button = mapMouseButton(event.getActionButton());
+                if (button != 0) {
+                    boolean down = (action == MotionEvent.ACTION_BUTTON_PRESS);
+                    if (down) {
+                        mHeldButton = button;
+                        display.sendTouch(LomiriDesktopDisplay.TOUCH_ACTION_DOWN,
+                            mPointerX, mPointerY, button);
+                    } else {
+                        if (mHeldButton == button) mHeldButton = 0;
+                        display.sendTouch(LomiriDesktopDisplay.TOUCH_ACTION_UP,
+                            mPointerX, mPointerY, button);
+                    }
+                }
+                return true;
+            }
+            default:
+                return super.onGenericMotionEvent(event);
+        }
+    }
+
+    private static int mapMouseButton(int actionButton) {
+        if (actionButton == MotionEvent.BUTTON_PRIMARY) {
+            return LomiriDesktopDisplay.POINTER_BUTTON_LEFT;
+        }
+        if (actionButton == MotionEvent.BUTTON_SECONDARY) {
+            return LomiriDesktopDisplay.POINTER_BUTTON_RIGHT;
+        }
+        if (actionButton == MotionEvent.BUTTON_TERTIARY) {
+            return LomiriDesktopDisplay.POINTER_BUTTON_MIDDLE;
+        }
+        return 0;
+    }
+
+    @Override
     public boolean onTouchEvent(MotionEvent event) {
         float x = event.getX();
         float y = event.getY();
@@ -703,7 +810,11 @@ public final class LomiriDesktopView extends View {
                 mDownTime = event.getEventTime();
                 mHandleDragged = false;
                 mMoved = false;
+                mTwoFingerScroll = false;
+                mScrollRemainderX = 0f;
+                mScrollRemainderY = 0f;
                 mMenuDownItem = -1;
+                mLastMouseButtons = event.getButtonState();
 
                 if (mMenuVisible) {
                     int item = menuItemAt(x, y);
@@ -733,9 +844,55 @@ public final class LomiriDesktopView extends View {
                     // Touch mode: the pointer jumps to the touched spot right away.
                     movePointerTo(pressed, x, y);
                 }
+                // Physical mouse click routed through onTouchEvent on some Android devices.
+                if (event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)) {
+                    int btn = (mLastMouseButtons & MotionEvent.BUTTON_SECONDARY) != 0
+                        ? LomiriDesktopDisplay.POINTER_BUTTON_RIGHT
+                        : (mLastMouseButtons & MotionEvent.BUTTON_TERTIARY) != 0
+                            ? LomiriDesktopDisplay.POINTER_BUTTON_MIDDLE
+                            : LomiriDesktopDisplay.POINTER_BUTTON_LEFT;
+                    movePointerTo(pressed, x, y);
+                    mHeldButton = btn;
+                    pressed.sendTouch(LomiriDesktopDisplay.TOUCH_ACTION_DOWN,
+                        mPointerX, mPointerY, btn);
+                }
+                return true;
+
+            case MotionEvent.ACTION_POINTER_DOWN:
+                if (mTarget == TARGET_DESKTOP && event.getPointerCount() >= 2) {
+                    // Switching to two-finger scroll cancels any in-progress button drag.
+                    releaseHeldButtonIfNeeded();
+                    mTwoFingerScroll = true;
+                    mMoved = true;
+                    mScrollLastX = (event.getX(0) + event.getX(1)) * 0.5f;
+                    mScrollLastY = (event.getY(0) + event.getY(1)) * 0.5f;
+                    mScrollRemainderX = 0f;
+                    mScrollRemainderY = 0f;
+                }
                 return true;
 
             case MotionEvent.ACTION_MOVE:
+                if (mTwoFingerScroll && event.getPointerCount() >= 2) {
+                    LomiriDesktopDisplay scrolling = mDisplay;
+                    if (scrolling != null && scrolling.hasInputClient()) {
+                        float cx = (event.getX(0) + event.getX(1)) * 0.5f;
+                        float cy = (event.getY(0) + event.getY(1)) * 0.5f;
+                        float d = getResources().getDisplayMetrics().density;
+                        float stepScale = Math.max(1f, 3f * d);
+                        // Natural scrolling: fingers down moves page up (negative Wayland axis).
+                        mScrollRemainderX += (mScrollLastX - cx) / stepScale * 10f;
+                        mScrollRemainderY += (mScrollLastY - cy) / stepScale * 10f;
+                        int sx = (int) mScrollRemainderX;
+                        int sy = (int) mScrollRemainderY;
+                        mScrollRemainderX -= sx;
+                        mScrollRemainderY -= sy;
+                        if (sx != 0 || sy != 0) scrolling.sendScroll(sx, sy);
+                        mScrollLastX = cx;
+                        mScrollLastY = cy;
+                    }
+                    return true;
+                }
+
                 if (!mMoved && distance(x, y, mDownX, mDownY) > mTapSlopPx) mMoved = true;
 
                 if (mTarget == TARGET_MENU) return true;
@@ -755,16 +912,27 @@ public final class LomiriDesktopView extends View {
                 if (moved == null || !moved.hasInputClient()) return true;
 
                 if (mPointerMode == PointerMode.TOUCH) {
-                    // Touch mode: a moving finger keeps the pointer under it.
+                    // Real drag in TOUCH mode: once the finger crosses slop, press the left
+                    // button and keep it held while moving so window dragging, resizing,
+                    // text selection, and launcher edge-swipes all work natively.
+                    if (mMoved && mHeldButton == 0
+                            && !event.isFromSource(android.view.InputDevice.SOURCE_MOUSE)) {
+                        mHeldButton = LomiriDesktopDisplay.POINTER_BUTTON_LEFT;
+                        moved.sendTouch(LomiriDesktopDisplay.TOUCH_ACTION_DOWN,
+                            mPointerX, mPointerY, mHeldButton);
+                    }
                     movePointerTo(moved, x, y);
                 } else {
-                    // Drag mode: the surface is a touchpad; motion is relative. Every event is
-                    // forwarded (no invalidate): the guest repaints from the frame the bridge
-                    // publishes, so asking this view to redraw for a pointer move only competed
-                    // with that paint.
+                    // Drag mode: the surface is a touchpad; motion is relative.
                     dragPointerBy(moved, x - mLastX, y - mLastY);
                     mLastX = x;
                     mLastY = y;
+                }
+                return true;
+
+            case MotionEvent.ACTION_POINTER_UP:
+                if (event.getPointerCount() <= 2) {
+                    mTwoFingerScroll = false;
                 }
                 return true;
 
@@ -772,6 +940,8 @@ public final class LomiriDesktopView extends View {
             case MotionEvent.ACTION_CANCEL:
                 int target = mTarget;
                 boolean heldLong = event.getEventTime() - mDownTime >= LONG_PRESS_MS;
+                boolean wasScroll = mTwoFingerScroll;
+                mTwoFingerScroll = false;
                 mTarget = TARGET_NONE;
 
                 if (target == TARGET_MENU) {
@@ -793,19 +963,23 @@ public final class LomiriDesktopView extends View {
                     return true;
                 }
 
-                if (target == TARGET_DESKTOP && action == MotionEvent.ACTION_UP) {
-                    LomiriDesktopDisplay display = mDisplay;
-                    if (display != null && display.hasInputClient()) {
-                        if (!mMoved) {
-                            // A tap is a click at that spot; a hold is a right-click.
-                            if (mPointerMode == PointerMode.TOUCH) {
-                                movePointerTo(display, x, y);
+                if (target == TARGET_DESKTOP) {
+                    if (mHeldButton != 0) {
+                        releaseHeldButtonIfNeeded();
+                    } else if (action == MotionEvent.ACTION_UP && !wasScroll) {
+                        LomiriDesktopDisplay display = mDisplay;
+                        if (display != null && display.hasInputClient()) {
+                            if (!mMoved) {
+                                // A tap is a left-click at that spot; a hold is a right-click.
+                                if (mPointerMode == PointerMode.TOUCH) {
+                                    movePointerTo(display, x, y);
+                                }
+                                clickPointer(display,
+                                    heldLong ? LomiriDesktopDisplay.POINTER_BUTTON_RIGHT
+                                        : LomiriDesktopDisplay.POINTER_BUTTON_LEFT);
+                            } else if (mPointerMode == PointerMode.DRAG && heldLong) {
+                                clickPointer(display, LomiriDesktopDisplay.POINTER_BUTTON_RIGHT);
                             }
-                            clickPointer(display,
-                                heldLong ? LomiriDesktopDisplay.POINTER_BUTTON_RIGHT
-                                    : LomiriDesktopDisplay.POINTER_BUTTON_LEFT);
-                        } else if (mPointerMode == PointerMode.DRAG && heldLong) {
-                            clickPointer(display, LomiriDesktopDisplay.POINTER_BUTTON_RIGHT);
                         }
                     }
                 }
@@ -949,8 +1123,11 @@ public final class LomiriDesktopView extends View {
 
     /** Keep the drawn cursor aligned with the guest pointer position. */
     private void updateCursorViewFromPointer() {
-        int frameWidth = mFrameWidth;
-        int frameHeight = mFrameHeight;
+        LomiriDesktopDisplay display = mDisplay;
+        int frameWidth = (display != null && display.getInputWidth() > 0)
+            ? display.getInputWidth() : mFrameWidth;
+        int frameHeight = (display != null && display.getInputHeight() > 0)
+            ? display.getInputHeight() : mFrameHeight;
         if (!mPointerValid || frameWidth <= 0 || frameHeight <= 0) return;
         computeDestination(getWidth(), getHeight(), frameWidth, frameHeight, mInputRect);
         float sx = (float) mInputRect.width() / frameWidth;
@@ -968,26 +1145,18 @@ public final class LomiriDesktopView extends View {
         float d = getResources().getDisplayMetrics().density;
         float h = 18f * d; // cursor height
         float w = 12f * d;
-        // White arrow with dark outline.
-        android.graphics.Path path = new android.graphics.Path();
-        path.moveTo(x, y);
-        path.lineTo(x, y + h);
-        path.lineTo(x + w * 0.32f, y + h * 0.72f);
-        path.lineTo(x + w * 0.58f, y + h * 0.98f);
-        path.lineTo(x + w * 0.74f, y + h * 0.90f);
-        path.lineTo(x + w * 0.48f, y + h * 0.62f);
-        path.lineTo(x + w, y + h * 0.62f);
-        path.close();
-        Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        fill.setColor(Color.WHITE);
-        fill.setStyle(Paint.Style.FILL);
-        Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-        stroke.setColor(Color.BLACK);
-        stroke.setStyle(Paint.Style.STROKE);
-        stroke.setStrokeWidth(1.5f * d);
-        stroke.setStrokeJoin(Paint.Join.ROUND);
-        canvas.drawPath(path, fill);
-        canvas.drawPath(path, stroke);
+        // White arrow with dark outline (reuses pre-allocated path and paints).
+        mCursorPath.reset();
+        mCursorPath.moveTo(x, y);
+        mCursorPath.lineTo(x, y + h);
+        mCursorPath.lineTo(x + w * 0.32f, y + h * 0.72f);
+        mCursorPath.lineTo(x + w * 0.58f, y + h * 0.98f);
+        mCursorPath.lineTo(x + w * 0.74f, y + h * 0.90f);
+        mCursorPath.lineTo(x + w * 0.48f, y + h * 0.62f);
+        mCursorPath.lineTo(x + w, y + h * 0.62f);
+        mCursorPath.close();
+        canvas.drawPath(mCursorPath, mCursorFillPaint);
+        canvas.drawPath(mCursorPath, mCursorStrokePaint);
     }
 
     // ---------------------------------------------------------------- geometry
@@ -1021,4 +1190,112 @@ public final class LomiriDesktopView extends View {
         out.set(left, top, left + drawWidth, top + drawHeight);
     }
 
+    // ---------------------------------------------------------------- text input
+
+    /**
+     * Send committed IME text into the guest. Newlines and tabs become real key events so the
+     * terminal receives Enter/Tab rather than control characters; everything else is injected as
+     * a Unicode code point through the bridge's xkb keymap lookup.
+     */
+    private void sendCommittedText(@NonNull CharSequence text) {
+        LomiriDesktopDisplay display = mDisplay;
+        if (display == null) return;
+        for (int i = 0; i < text.length(); ) {
+            int cp = Character.codePointAt(text, i);
+            i += Character.charCount(cp);
+            if (cp == '\r' || cp == '\n') {
+                if (cp == '\r' && i < text.length() && text.charAt(i) == '\n') i++;
+                display.sendKey(true, 28, 0);
+                display.sendKey(false, 28, 0);
+            } else if (cp == '\t') {
+                display.sendKey(true, 15, 0);
+                display.sendKey(false, 15, 0);
+            } else if (cp >= 32 && cp != 127) {
+                display.sendText(cp);
+            }
+        }
+    }
+
+    /** Forward a key event from the IME or a hardware keyboard to the guest. */
+    private boolean forwardKeyToGuest(@Nullable KeyEvent event) {
+        LomiriDesktopDisplay display = mDisplay;
+        if (display == null || event == null) return false;
+        int action = event.getAction();
+        if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
+        int keyCode = event.getKeyCode();
+        if (keyCode == KeyEvent.KEYCODE_BACK) return false;
+        if (DesktopKeyMap.isModifierKey(keyCode)) return false;
+        int evdev = DesktopKeyMap.toEvdev(keyCode);
+        if (evdev > 0) {
+            int mods = DesktopKeyMap.modifiersFromMetaState(event.getMetaState());
+            if (DesktopKeyMap.needsShift(keyCode)) mods |= DesktopKeyMap.MOD_SHIFT;
+            display.sendKey(action == KeyEvent.ACTION_DOWN, evdev, mods);
+            return true;
+        }
+        // Key codes without an evdev slot (some punctuation/IME virtual keys): fall back to the
+        // character the key map produces on press, so nothing printable is lost.
+        if (action == KeyEvent.ACTION_DOWN) {
+            int cp = event.getUnicodeChar(event.getMetaState());
+            if (cp >= 32) {
+                sendCommittedText(new String(Character.toChars(cp)));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+        // TYPE_NULL is what Termux's own TerminalView uses: most soft keyboards then deliver key
+        // events (handled below), while keyboards that commit text use commitText(). The bridge
+        // consumes the keys; there is no real editable field in this view.
+        outAttrs.inputType = InputType.TYPE_NULL;
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN
+            | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+        return new BaseInputConnection(this, true) {
+            @Override
+            public boolean finishComposingText() {
+                super.finishComposingText();
+                Editable editable = getEditable();
+                if (editable != null && editable.length() > 0) {
+                    sendCommittedText(editable);
+                    editable.clear();
+                }
+                return true;
+            }
+
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                super.commitText(text, newCursorPosition);
+                Editable editable = getEditable();
+                if (editable != null && editable.length() > 0) {
+                    sendCommittedText(editable);
+                    editable.clear();
+                } else if (text != null && text.length() > 0) {
+                    sendCommittedText(text);
+                }
+                return true;
+            }
+
+            @Override
+            public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                LomiriDesktopDisplay display = mDisplay;
+                if (display != null) {
+                    for (int i = 0; i < beforeLength; i++) {
+                        display.sendKey(true, 14, 0);
+                        display.sendKey(false, 14, 0);
+                    }
+                }
+                return true;
+            }
+
+            @Override
+            public boolean sendKeyEvent(KeyEvent event) {
+                if (forwardKeyToGuest(event)) return true;
+                return super.sendKeyEvent(event);
+            }
+        };
+    }
+
 }
+

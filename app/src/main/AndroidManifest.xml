@@ -89,6 +89,7 @@
             android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:theme="@style/Theme.TermuxActivity.DayNight.NoActionBar"
+            android:windowSoftInputMode="adjustNothing|stateAlwaysHidden"
             tools:targetApi="n" />
 
         <activity-alias

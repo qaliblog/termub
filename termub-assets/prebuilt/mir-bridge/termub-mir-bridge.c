@@ -82,6 +82,7 @@
 #define INPUT_TYPE_TOUCH 1
 #define INPUT_TYPE_KEY 2
 #define INPUT_TYPE_TEXT 3
+#define INPUT_TYPE_SCROLL 4
 
 #define TOUCH_DOWN 0
 #define TOUCH_MOVE 1
@@ -97,6 +98,7 @@
 #define KEY_LEFTSHIFT 42
 #define BTN_LEFT 0x110
 #define BTN_RIGHT 0x111
+#define BTN_MIDDLE 0x112
 
 struct bridge {
     struct wl_display *display;
@@ -110,6 +112,25 @@ struct bridge {
     struct zwlr_virtual_pointer_manager_v1 *vp_manager;
     struct zwp_virtual_keyboard_v1 *keyboard;
     struct zwlr_virtual_pointer_v1 *pointer;
+
+    /* Nested-pointer homing state.
+
+       Lomiri is itself a Mir compositor nested inside the outer Mir server, and
+       its inner pointer does not take outer absolute coordinates at face value:
+       after the pointer enters the inner surface, each outer motion at O updates
+       the inner position as I = clamp(I + (O - L)) with L starting at (0,0) and
+       I starting at the centre of the output. (The enter event itself changes
+       neither.) That makes the first tap land in the middle and later taps
+       accumulate relative deltas, so launcher icons could never be clicked.
+
+       Once the inner pointer is moved to the bottom-right corner with a motion
+       that clamps there, I and L are both (W-1,H-1), i.e. I == L. From then on
+       I = clamp(L + (O - L)) = O, so outer absolute motion coordinates map 1:1
+       to the inner pointer and stay that way as long as no out-of-range
+       coordinate clamps the pointer. A two-step motion (0,0) then (W-1,H-1)
+       establishes that state from any prior state, including the very first
+       motion that only delivers the enter event. */
+    bool pointer_homed;
 
     struct wl_shm_pool *pool;
     struct wl_buffer *buffer;
@@ -157,8 +178,24 @@ struct bridge {
        this. */
     size_t fb_capacity;
 
-    /* How many input records were logged (the first few only). */
+    /* XKB modifier masks so zwp_virtual_keyboard_v1_modifiers() updates the
+       compositor's modifier state (Ctrl/Alt/Shift). Without this, key() alone
+       for modifier keys is ignored by Mir's shortcut handler (e.g. Ctrl-Alt-Arrow
+       screen rotation) and by Wayland clients. */
+    uint32_t mod_mask_ctrl;
+    uint32_t mod_mask_alt;
+    uint32_t mod_mask_shift;
+    uint32_t mods_depressed;
+
+    /* Reverse map of the installed xkb keymap for text injection (INPUT_TYPE_TEXT): ASCII
+       code point -> evdev scan code (Mir adds the +8 XKB offset itself) and whether the
+       character sits on the shifted level. Built once when the keymap is installed. */
+    uint32_t text_keycode[128];
+    bool text_shift[128];
+
+    /* How many input records were logged (the first few only), plus optional verbose flag. */
     unsigned logged_events;
+    bool input_debug;
 
     /* Consecutive captures whose pixels were identical to the published frame. A static
        desktop re-captures the same picture many times a second; republishing it makes the
@@ -316,22 +353,73 @@ static uint32_t next_event_time(struct bridge *b) {
 /* The protocol calls below only queue requests; the caller flushes once per batch of input
    records. A flush per injected event is a syscall per touch sample, and under proot every
    syscall is trapped, which is what made pointer movement lag behind the finger. */
+static void sync_modifiers(struct bridge *b) {
+    if (!b->keyboard) return;
+    zwp_virtual_keyboard_v1_modifiers(b->keyboard, b->mods_depressed, 0, 0, 0);
+}
+
 static void inject_key(struct bridge *b, uint32_t code, uint32_t state) {
     if (!b->keyboard) return;
-    zwp_virtual_keyboard_v1_key(b->keyboard, b->serial, code, state);
+    zwp_virtual_keyboard_v1_key(b->keyboard, next_event_time(b), code, state);
     b->force_capture = true;
 }
 
 static void inject_modifiers(struct bridge *b, uint32_t mods, bool down) {
+    if (!b->keyboard || !mods) return;
     if (down) {
-        if (mods & MOD_CTRL) inject_key(b, KEY_LEFTCTRL, 1);
-        if (mods & MOD_ALT) inject_key(b, KEY_LEFTALT, 1);
-        if (mods & MOD_SHIFT) inject_key(b, KEY_LEFTSHIFT, 1);
+        if (mods & MOD_CTRL) {
+            inject_key(b, KEY_LEFTCTRL, 1);
+            b->mods_depressed |= b->mod_mask_ctrl;
+        }
+        if (mods & MOD_ALT) {
+            inject_key(b, KEY_LEFTALT, 1);
+            b->mods_depressed |= b->mod_mask_alt;
+        }
+        if (mods & MOD_SHIFT) {
+            inject_key(b, KEY_LEFTSHIFT, 1);
+            b->mods_depressed |= b->mod_mask_shift;
+        }
     } else {
-        if (mods & MOD_SHIFT) inject_key(b, KEY_LEFTSHIFT, 0);
-        if (mods & MOD_ALT) inject_key(b, KEY_LEFTALT, 0);
-        if (mods & MOD_CTRL) inject_key(b, KEY_LEFTCTRL, 0);
+        if (mods & MOD_SHIFT) {
+            inject_key(b, KEY_LEFTSHIFT, 0);
+            b->mods_depressed &= ~b->mod_mask_shift;
+        }
+        if (mods & MOD_ALT) {
+            inject_key(b, KEY_LEFTALT, 0);
+            b->mods_depressed &= ~b->mod_mask_alt;
+        }
+        if (mods & MOD_CTRL) {
+            inject_key(b, KEY_LEFTCTRL, 0);
+            b->mods_depressed &= ~b->mod_mask_ctrl;
+        }
     }
+    sync_modifiers(b);
+}
+
+/* Move the inner Lomiri pointer to the absolute output position (x,y).
+
+   See struct bridge::pointer_homed for why a homing step is needed before the
+   first motion. Coordinates are clamped to the output so an out-of-range value
+   can never disturb the I == L invariant. */
+static void pointer_move_to(struct bridge *b, int32_t x, int32_t y) {
+    if (!b->pointer || !b->width || !b->height) return;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if ((uint32_t)x >= b->width) x = (int32_t)b->width - 1;
+    if ((uint32_t)y >= b->height) y = (int32_t)b->height - 1;
+    if (!b->pointer_homed) {
+        zwlr_virtual_pointer_v1_motion_absolute(b->pointer, next_event_time(b), 0, 0,
+                                                b->width, b->height);
+        zwlr_virtual_pointer_v1_frame(b->pointer);
+        zwlr_virtual_pointer_v1_motion_absolute(b->pointer, next_event_time(b),
+                                                b->width - 1, b->height - 1,
+                                                b->width, b->height);
+        zwlr_virtual_pointer_v1_frame(b->pointer);
+        b->pointer_homed = true;
+    }
+    zwlr_virtual_pointer_v1_motion_absolute(b->pointer, next_event_time(b), (uint32_t)x,
+                                            (uint32_t)y, b->width, b->height);
+    zwlr_virtual_pointer_v1_frame(b->pointer);
 }
 
 static void inject_touch(struct bridge *b, int action, int32_t x, int32_t y, uint32_t button) {
@@ -349,7 +437,7 @@ static void inject_touch(struct bridge *b, int action, int32_t x, int32_t y, uin
     if (!b->width || !b->height) return;
     /* The first few events, so a session that receives input but shows no reaction can be
        told apart from one that never received any. */
-    if (b->logged_events < 5) {
+    if (b->input_debug || b->logged_events < 12) {
         b->logged_events++;
         log_msg("input: action %d at %d,%d (button 0x%x, output %ux%u)", action, x, y, button,
                 b->width, b->height);
@@ -357,21 +445,18 @@ static void inject_touch(struct bridge *b, int action, int32_t x, int32_t y, uin
     /* Ask for the resulting frame right away (see struct bridge::force_capture). */
     b->force_capture = true;
     /* The Android side sends the evdev button to press in the record's code field, so a
-       long press can be a real right-click. Zero means "plain left click". */
-    if (button != BTN_LEFT && button != BTN_RIGHT) button = BTN_LEFT;
+       long press can be a real right-click and a middle mouse button works natively. */
+    if (button != BTN_LEFT && button != BTN_RIGHT && button != BTN_MIDDLE) button = BTN_LEFT;
     switch (action) {
         case TOUCH_DOWN:
             /* A separate motion event before the press: a press at a position the compositor
                has not been told about yet is delivered to whatever was under the old position
                (a click on the previous window), which reads as "clicks do not work". */
-            zwlr_virtual_pointer_v1_motion_absolute(b->pointer, next_event_time(b),
-                                                    (uint32_t)x, (uint32_t)y, b->width, b->height);
-            zwlr_virtual_pointer_v1_frame(b->pointer);
+            pointer_move_to(b, x, y);
             zwlr_virtual_pointer_v1_button(b->pointer, next_event_time(b), button, 1);
             break;
         case TOUCH_MOVE:
-            zwlr_virtual_pointer_v1_motion_absolute(b->pointer, next_event_time(b),
-                                                    (uint32_t)x, (uint32_t)y, b->width, b->height);
+            pointer_move_to(b, x, y);
             break;
         case TOUCH_UP:
             zwlr_virtual_pointer_v1_button(b->pointer, next_event_time(b), button, 0);
@@ -388,13 +473,52 @@ static void inject_touch(struct bridge *b, int action, int32_t x, int32_t y, uin
 }
 
 static void inject_text(struct bridge *b, uint32_t codepoint) {
-    /* Text injection uses the virtual keyboard: map the Unicode code point to a
-     * keysym and press/release it. For ASCII this is the code point itself. */
+    /* Text injection uses the virtual keyboard: look the code point up in the keymap's
+     * reverse table and press/release the corresponding evdev scan code, holding Shift for
+     * shifted symbols. Unknown code points (non-ASCII in the fixed xkb keymap) are dropped
+     * instead of pressing an unrelated key. */
     if (!b->keyboard || codepoint == 0) return;
-    uint32_t keysym = codepoint;
-    uint32_t code = keysym + 8; /* xkb: keycode = keysym + 8 offset for ASCII */
+    if (codepoint >= 128 || b->text_keycode[codepoint] == 0) {
+        log_msg("text: no keymap entry for U+%04X", codepoint);
+        return;
+    }
+    uint32_t code = b->text_keycode[codepoint];
+    bool shift = b->text_shift[codepoint];
+    if (shift) {
+        inject_key(b, KEY_LEFTSHIFT, 1);
+        b->mods_depressed |= b->mod_mask_shift;
+        sync_modifiers(b);
+    }
     inject_key(b, code, 1);
     inject_key(b, code, 0);
+    if (shift) {
+        inject_key(b, KEY_LEFTSHIFT, 0);
+        b->mods_depressed &= ~b->mod_mask_shift;
+        sync_modifiers(b);
+    }
+}
+
+static void inject_scroll(struct bridge *b, int32_t dx, int32_t dy) {
+    if (!b->pointer) return;
+    if (dx == 0 && dy == 0) return;
+    uint32_t t = next_event_time(b);
+    b->force_capture = true;
+    if (b->input_debug || b->logged_events < 16) {
+        b->logged_events++;
+        log_msg("input: scroll dx=%d dy=%d", dx, dy);
+    }
+    zwlr_virtual_pointer_v1_axis_source(b->pointer, WL_POINTER_AXIS_SOURCE_WHEEL);
+    if (dy != 0) {
+        zwlr_virtual_pointer_v1_axis(b->pointer, t, WL_POINTER_AXIS_VERTICAL_SCROLL,
+                                     wl_fixed_from_int(dy));
+    }
+    if (dx != 0) {
+        zwlr_virtual_pointer_v1_axis(b->pointer, t, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+                                     wl_fixed_from_int(dx));
+    }
+    zwlr_virtual_pointer_v1_frame(b->pointer);
+    if (wl_display_flush(b->display) < 0 && errno != EAGAIN)
+        log_msg("input: flushing scroll event failed: %s", strerror(errno));
 }
 
 static void handle_input_record(struct bridge *b, const uint8_t *rec) {
@@ -412,12 +536,22 @@ static void handle_input_record(struct bridge *b, const uint8_t *rec) {
             inject_touch(b, action, x, y, code);
             break;
         case INPUT_TYPE_KEY:
-            inject_modifiers(b, mods, true);
-            inject_key(b, code, action == 0 ? 1 : 0);
-            inject_modifiers(b, mods, false);
+            if (b->input_debug || mods != 0) {
+                log_msg("input: key code=%u action=%u mods=0x%x", code, action, mods);
+            }
+            if (action == 0) {
+                inject_modifiers(b, mods, true);
+                inject_key(b, code, 1);
+            } else {
+                inject_key(b, code, 0);
+                inject_modifiers(b, mods, false);
+            }
             break;
         case INPUT_TYPE_TEXT:
             inject_text(b, code);
+            break;
+        case INPUT_TYPE_SCROLL:
+            inject_scroll(b, x, y);
             break;
         default:
             break;
@@ -664,6 +798,7 @@ static void sc_buffer(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32
             b->width = width;
             b->height = height;
             b->seq = 0;
+            b->pointer_homed = false;
             fb_write_u32(8, width);
             fb_write_u32(12, height);
             fb_write_u32(16, width * 4);
@@ -875,6 +1010,41 @@ static void install_keymap(struct bridge *b) {
         if (ctx) xkb_context_unref(ctx);
         return;
     }
+    xkb_mod_index_t ci = xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_CTRL);
+    xkb_mod_index_t ai = xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_ALT);
+    xkb_mod_index_t si = xkb_keymap_mod_get_index(keymap, XKB_MOD_NAME_SHIFT);
+    b->mod_mask_ctrl = (ci != XKB_MOD_INVALID) ? (1u << ci) : (1u << 2);
+    b->mod_mask_alt = (ai != XKB_MOD_INVALID) ? (1u << ai) : (1u << 3);
+    b->mod_mask_shift = (si != XKB_MOD_INVALID) ? (1u << si) : (1u << 0);
+    b->mods_depressed = 0;
+    log_msg("keymap modifier masks: ctrl=0x%x alt=0x%x shift=0x%x",
+            b->mod_mask_ctrl, b->mod_mask_alt, b->mod_mask_shift);
+
+    /* Build the text-injection table from this keymap instead of assuming an ASCII/keysym
+       relation: zwp_virtual_keyboard_v1.key carries a Linux evdev scan code, and the XKB
+       keycode for a character is whatever the keymap assigns to it (shifted symbols live on
+       level 1). */
+    memset(b->text_keycode, 0, sizeof(b->text_keycode));
+    memset(b->text_shift, 0, sizeof(b->text_shift));
+    xkb_keycode_t min_kc = xkb_keymap_min_keycode(keymap);
+    xkb_keycode_t max_kc = xkb_keymap_max_keycode(keymap);
+    for (xkb_keycode_t kc = min_kc; kc <= max_kc; kc++) {
+        for (xkb_level_index_t level = 0; level < 2; level++) {
+            const xkb_keysym_t *syms = NULL;
+            int nsyms = xkb_keymap_key_get_syms_by_level(keymap, kc, 0, level, &syms);
+            for (int i = 0; i < nsyms; i++) {
+                uint32_t cp = xkb_keysym_to_utf32(syms[i]);
+                if (cp > 0 && cp < 128 && b->text_keycode[cp] == 0 && kc >= 8) {
+                    b->text_keycode[cp] = (uint32_t)kc - 8; /* Mir adds +8 back for XKB */
+                    b->text_shift[cp] = (level == 1);
+                }
+            }
+        }
+    }
+    unsigned text_entries = 0;
+    for (unsigned i = 0; i < sizeof(b->text_keycode) / sizeof(b->text_keycode[0]); i++)
+        if (b->text_keycode[i]) text_entries++;
+    log_msg("text keymap entries: %u printable ASCII code points", text_entries);
     char *str = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
     size_t len = str ? strlen(str) + 1 : 0;
     int fd = memfd_create("termub-keymap", MFD_CLOEXEC);
@@ -931,6 +1101,7 @@ static int connect_display(struct bridge *b) {
     }
 
     install_keymap(b);
+    b->pointer_homed = false;
     if (b->vp_manager && b->seat) {
         b->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(b->vp_manager, b->seat);
     }
@@ -964,6 +1135,7 @@ static void forget_display(struct bridge *b) {
     b->vp_manager = NULL;
     b->keyboard = NULL;
     b->pointer = NULL;
+    b->pointer_homed = false;
     b->frame = NULL;
     b->buffer = NULL;
     b->have_buffer = false;
@@ -977,6 +1149,8 @@ int main(int argc, char **argv) {
     memset(&b, 0, sizeof(b));
     b.fb_fd = -1;
     b.input_fd = -1;
+    const char *dbg = getenv("TERMUB_INPUT_DEBUG");
+    b.input_debug = (dbg && dbg[0] == '1');
 
     const char *fb_path = NULL;
     const char *input_socket = "termub-desktop-input";

@@ -41,6 +41,10 @@ log() {
 
 FB_PATH="${TERMUB_DESKTOP_FB:-/run/termub/fb.buf}"
 INPUT_SOCKET="${TERMUB_DESKTOP_INPUT_SOCKET:-termub-desktop-input}"
+STAGE_FILE="$(dirname "${FB_PATH}")/stage"
+write_stage() {
+  printf '%s\n' "$1" > "${STAGE_FILE}" 2>/dev/null || true
+}
 
 # Used by the Wayland readiness probe; absent python3 degrades to a socket-file test.
 PYTHON_BIN="$(command -v python3 2>/dev/null || true)"
@@ -123,12 +127,31 @@ MIR_INPUT_LIB="termub:input-stub"
 # event loop; built by provision-desktop.sh, see prebuilt/mir-eintr-shim/.
 MIR_EINTR_SHIM="/usr/local/lib/termub-mir-eintr-shim.so"
 
+# Makes Lomiri's InputInfo QML plugin see the pointer that the bridge injects as a
+# real virtual input device. Under proot, udev cannot enumerate /sys/class/input
+# (Android SELinux) and has no udev database, so Lomiri reports "Pointer devices: 0"
+# and OrientedShell.qml forces usage-mode back to Staged, hiding the launcher.
+# See prebuilt/udev-input-shim/.
+MIR_INPUT_SHIM="/usr/local/lib/termub-udev-input-shim.so"
+# Patches Lomiri's InputDispatcherFilter so pointer coordinates stay absolute
+# instead of drifting back to a stale QML mouse position (see prebuilt/cursor-shim/).
+CURSOR_SHIM="/usr/local/bin/termub-cursor-shim.so"
+# Fixture directory the shim reports as the device's syspath; Lomiri lists its
+# event* children to build the /dev/input/eventN path it opens.
+FAKE_INPUT_SYSPATH="$(dirname "${FB_PATH}")/udev/input99"
+
 # ---- Runtime directory ------------------------------------------------------
 # Android only permits writable app-private storage; /run may not exist in the
 # rootfs (systemd is not PID 1 under proot), so create the runtime dirs eagerly.
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/termub/runtime}"
 mkdir -p "${XDG_RUNTIME_DIR}" "${XDG_RUNTIME_DIR}/pulse"
 chmod 700 "${XDG_RUNTIME_DIR}" 2>/dev/null || true
+# Empty event child for the virtual-pointer udev fixture (see MIR_INPUT_SHIM).
+mkdir -p "${FAKE_INPUT_SYSPATH}/event99" 2>/dev/null || true
+# Suppress Lomiri's first-run tutorial wizard so the session opens on the home
+# screen with the launcher visible.
+mkdir -p "${HOME}/.config/lomiri" 2>/dev/null || true
+touch "${HOME}/.config/lomiri/wizard-has-run" 2>/dev/null || true
 
 # ---- Session D-Bus ----------------------------------------------------------
 # The Lomiri shell and its session helpers talk to a session bus; without one the
@@ -268,7 +291,7 @@ wait_for_system_bus() {
 # on the host), so they survive desktop restarts, rotations and rootfs reinstalls.
 # They are applied only when the marker for this script version is missing, which
 # makes every later session pay a single `test -f`.
-TUNE_MARKER="${HOME}/.termub-desktop-tuned-5"
+TUNE_MARKER="${HOME}/.termub-desktop-tuned-8"
 apply_desktop_effects_off() {
   command -v gsettings >/dev/null 2>&1 || return 0
   # lowgfx            - Lomiri's own low-graphics mode: no fancy window effects (the
@@ -287,8 +310,10 @@ apply_desktop_effects_off() {
   # gsettings needs a working D-Bus/dconf activation path. Under proot the plain
   # session bus may not activate dconf, so run the writes in a throwaway dbus session
   # when dbus-run-session is available. (This is what makes the values persist.)
+  # Pin only real installed desktop apps so the Lomiri launcher shows working icons.
+  LAUNCHER_ITEMS="['application:///lomiri-terminal-app.desktop', 'application:///lomiri-system-settings.desktop']"
   if command -v dbus-run-session >/dev/null 2>&1; then
-    dbus-run-session -- bash -c 'gsettings set com.lomiri.Shell lowgfx true || true; gsettings set com.lomiri.Shell enable-blur false || true; gsettings set com.lomiri.Shell minimize-fast-duration 0 || true; gsettings set com.lomiri.Shell minimize-slow-duration 0 || true; gsettings set com.lomiri.Shell minimize-speed-threshold 1000 || true; gsettings set org.gnome.desktop.interface enable-animations false || true; gsettings set org.gnome.desktop.interface gtk-enable-animations false || true; gsettings set org.gnome.desktop.interface enable-hot-corners false || true; gsettings set org.gnome.desktop.wm.preferences animate-minimize false || true; gsettings set org.gnome.desktop.wm.preferences animate-shade false || true; gsettings set com.lomiri.Shell usage-mode Windowed || true; gsettings set com.lomiri.Shell autohide-launcher false || true; gsettings set com.lomiri.Shell form-factor Desktop || true' >/dev/null 2>&1 || true
+    dbus-run-session -- bash -c "gsettings set com.lomiri.Shell lowgfx true || true; gsettings set com.lomiri.Shell enable-blur false || true; gsettings set com.lomiri.Shell minimize-fast-duration 0 || true; gsettings set com.lomiri.Shell minimize-slow-duration 0 || true; gsettings set com.lomiri.Shell minimize-speed-threshold 1000 || true; gsettings set org.gnome.desktop.interface enable-animations false || true; gsettings set org.gnome.desktop.interface gtk-enable-animations false || true; gsettings set org.gnome.desktop.interface enable-hot-corners false || true; gsettings set org.gnome.desktop.wm.preferences animate-minimize false || true; gsettings set org.gnome.desktop.wm.preferences animate-shade false || true; gsettings set com.lomiri.Shell usage-mode Windowed || true; gsettings set com.lomiri.Shell autohide-launcher false || true; gsettings set com.lomiri.Shell form-factor Desktop || true; gsettings set com.lomiri.Shell launcher-position Left || true; gsettings set com.lomiri.Shell.Launcher items \"${LAUNCHER_ITEMS}\" || true" >/dev/null 2>&1 || true
     return 0
   fi
   set_gsettings com.lomiri.Shell lowgfx true
@@ -305,6 +330,7 @@ apply_desktop_effects_off() {
   set_gsettings com.lomiri.Shell autohide-launcher false
   set_gsettings com.lomiri.Shell form-factor Desktop
   set_gsettings com.lomiri.Shell launcher-position Left
+  set_gsettings com.lomiri.Shell.Launcher items "${LAUNCHER_ITEMS}"
   # QtQuick: the basic render loop draws on the GUI thread instead of handing frames to a
   # separate render thread. With llvmpipe there is no GPU to overlap with, so the threaded
   # loop only adds a hand-off per frame - and it is the hand-off that makes a resize (or a
@@ -434,7 +460,7 @@ printf '%s %s\n' "${WIDTH}" "${HEIGHT}" >"${GEOMETRY_STATE}" 2>/dev/null || true
 # loop measured ~3s on every rotation (the geometry-to-Mir gap). procps' pkill
 # treats its -f argument as an extended regular expression, so alternation is
 # supported, and `lomiri` alone also matches lomiri-system-compositor.
-pkill -f 'termub-mir-bridge|lomiri|mir_demo_server' 2>/dev/null || true
+pkill -f 'termub-mir-bridge|lomiri|mir_demo_server|termub-fake-systemd' 2>/dev/null || true
 
 # Wait for the LIVE ones to actually be gone instead of sleeping a flat second.
 # A fresh start has nothing to kill and pays nothing; a rotation needs the old
@@ -462,6 +488,9 @@ log "No leftover compositor processes remain";
 # blank (the previous run's wayland-0/wayland-1 were still in the runtime dir), so
 # remove them before anything is started.
 rm -f "${XDG_RUNTIME_DIR}"/wayland-* 2>/dev/null || true
+rm -f "${XDG_RUNTIME_DIR}/termub-lomiri-wayland" 2>/dev/null || true
+rm -rf /run/termub/cgroup 2>/dev/null || true
+mkdir -p /run/termub/cgroup 2>/dev/null || true
 
 # Everything the previous session left behind is gone by now; from here to the
 # Mir start below is only binary discovery.
@@ -472,6 +501,7 @@ cleanup() {
   [ -n "${BRIDGE_PID:-}" ] && kill "${BRIDGE_PID}" 2>/dev/null || true
   [ -n "${LOMIRI_PID:-}" ] && kill "${LOMIRI_PID}" 2>/dev/null || true
   [ -n "${MIR_PID:-}" ] && kill "${MIR_PID}" 2>/dev/null || true
+  [ -n "${FAKE_SYSTEMD_PID:-}" ] && kill "${FAKE_SYSTEMD_PID}" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
@@ -508,16 +538,25 @@ fi
 # termub-egl-probe reports a real hardware renderer and a DRM render node is
 # present, use hardware EGL. Otherwise fall back to llvmpipe and log that fact.
 # The Android app separately probes its own EGL/GLES renderer (GpuProbe).
+DRI_NODES="$(ls /dev/dri 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+GPU_CACHE="${XDG_RUNTIME_DIR}/gpu-probe.cache"
 GPU_RENDERER=""
-if [ -x /usr/local/bin/termub-egl-probe ]; then
+GPU_PROBE_KEY="${DRI_NODES:-none}"
+if [ -f "${GPU_CACHE}" ]; then
+  _cached_key="$(sed -n '1p' "${GPU_CACHE}" 2>/dev/null || true)"
+  if [ "${_cached_key}" = "${GPU_PROBE_KEY}" ]; then
+    GPU_RENDERER="$(sed -n '2p' "${GPU_CACHE}" 2>/dev/null || true)"
+  fi
+fi
+if [ -z "${GPU_RENDERER}" ] && [ -x /usr/local/bin/termub-egl-probe ]; then
   GPU_RENDERER="$(timeout 15 /usr/local/bin/termub-egl-probe 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  printf '%s\n%s\n' "${GPU_PROBE_KEY}" "${GPU_RENDERER:-unavailable}" > "${GPU_CACHE}" 2>/dev/null || true
 fi
 GPU_HW=0
 case "${GPU_RENDERER}" in
-  *llvmpipe*|*softpipe*|*swrast*|*"") GPU_HW=0 ;;
+  *llvmpipe*|*softpipe*|*swrast*|*unavailable*|*"") GPU_HW=0 ;;
   *) GPU_HW=1 ;;
 esac
-DRI_NODES="$(ls /dev/dri 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
 log "GPU probe: guest EGL renderer=${GPU_RENDERER:-unavailable}; /dev/dri=${DRI_NODES:-none}"
 if [ "${GPU_HW}" = "1" ] && [ -n "${DRI_NODES}" ]; then
   unset GALLIUM_DRIVER LIBGL_ALWAYS_SOFTWARE
@@ -537,6 +576,7 @@ else
   log "Hardware EGL unavailable in this guest; using llvmpipe software rendering on ${LP_NUM_THREADS} threads"
 fi
 
+write_stage "Starting Mir compositor..."
 log "Starting Mir compositor: ${MIR_BIN} (GPU_HW=${GPU_HW})"
 
 "${MIR_BIN}" \
@@ -595,6 +635,7 @@ fi
 # The bridge attaches to the OUTER server: that is the output showing the nested
 # Lomiri desktop, and the seat the app's input is injected into. Lomiri's Mir
 # server receives it as the nested-Wayland input platform.
+write_stage "Starting display bridge..."
 log "Starting display bridge -> ${FB_PATH} (via ${OUTER_DISPLAY})"
 WAYLAND_DISPLAY="${OUTER_DISPLAY}" "${BRIDGE_BIN}" \
   --fb "${FB_PATH}" \
@@ -626,6 +667,27 @@ done
 # started in the background above is listening before it asks.
 wait_for_system_bus || true
 
+# ---- Fake systemd user manager ----------------------------------------------
+# Lomiri only lists/starts applications through lomiri-app-launch (LAL), which
+# asks a systemd *user* manager on the session bus (org.freedesktop.systemd1) to
+# create transient units. The guest has no systemd, so without this tiny daemon
+# tapping a launcher icon does nothing at all (QtMir never receives a client).
+# It spawns the app, writes the cgroup PID files the guest can no longer read
+# from /sys/fs/cgroup, and reports unit lifecycle back to LAL.
+FAKE_SYSTEMD_BIN="/usr/local/bin/termub-fake-systemd.py"
+CGROUP_ROOT="/run/termub/cgroup"
+FAKE_SYSTEMD_PID=""
+start_fake_systemd() {
+  [ -x "${FAKE_SYSTEMD_BIN}" ] || { log "WARNING: ${FAKE_SYSTEMD_BIN} is missing; launcher apps cannot start"; return 0; }
+  [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || { log "WARNING: no session bus; fake systemd not started"; return 0; }
+  : >"${XDG_RUNTIME_DIR}/fake-systemd.log" 2>/dev/null || true
+  : >"${XDG_RUNTIME_DIR}/fake-systemd.out" 2>/dev/null || true
+  LOMIRI_APP_LAUNCH_SYSTEMD_CGROUP_ROOT="${CGROUP_ROOT}" \
+    python3 "${FAKE_SYSTEMD_BIN}" >>"${XDG_RUNTIME_DIR}/fake-systemd.out" 2>&1 &
+  FAKE_SYSTEMD_PID=$!
+  log "Started fake systemd user manager (pid ${FAKE_SYSTEMD_PID}) for launcher apps"
+}
+
 # Start the shell once, and wait for the socket of the Mir server it creates for
 # its own clients (wayland-1 when the outer server holds wayland-0). Communication
 # with the caller happens through LOMIRI_PID and LOMIRI_SOCKET: a non-empty
@@ -634,6 +696,7 @@ LOMIRI_SOCKET=""
 start_lomiri_shell() {
   LOMIRI_SOCKET=""
   LOMIRI_ENV=(
+    "LOMIRI_APP_LAUNCH_SYSTEMD_CGROUP_ROOT=${CGROUP_ROOT}"
     "MIR_SERVER_WAYLAND_HOST=${OUTER_DISPLAY}"
     "MIR_SERVER_PLATFORM_DISPLAY_LIBS=mir:wayland"
     "MIR_SERVER_PLATFORM_RENDERING_LIBS=mir:egl-generic"
@@ -677,15 +740,39 @@ start_lomiri_shell() {
     # Lomiri is a phone shell scaled by its own grid; letting Qt add a high-DPI factor on
     # top of that makes it render (and then downscale) a larger scene for nothing.
     "QT_ENABLE_HIGHDPI_SCALING=0"
+    # OrientedShell.qml forces usage-mode back to Staged whenever min(width, height) <= 60gu.
+    # At the default GRID_UNIT_PX=8, 60gu is 480px - larger than both our portrait width (340)
+    # and landscape height (300) - which permanently hides the left-side launcher. Setting
+    # GRID_UNIT_PX=4 keeps 60gu at 240px so Windowed mode and the launcher stay enabled.
+    "GRID_UNIT_PX=${TERMUB_GRID_UNIT_PX:-4}"
+    # The shim reports the bridge's virtual pointer to InputInfo and fabricates the
+    # fixture sysfs tree it lists; the path is relative to the shared run directory.
+    "TERMUB_VIRTUAL_INPUT_SYSPATH=${FAKE_INPUT_SYSPATH}"
   )
+  # LAL connects to the systemd user manager through this socket when set; our
+  # fake manager lives on the session bus at the same path.
+  [ -S "${XDG_RUNTIME_DIR}/bus" ] && LOMIRI_ENV+=("LOMIRI_APP_LAUNCH_SYSTEMD_PATH=${XDG_RUNTIME_DIR}/bus")
   # Mir's nested-Wayland event loop aborts on EINTR (see prebuilt/mir-eintr-shim);
   # the shell spawns short-lived helpers, so a child exiting is enough to kill
-  # the desktop without this.
+  # the desktop without this. The udev-input shim gives Lomiri a pointer device so
+  # it keeps Windowed mode and shows the left launcher (prebuilt/udev-input-shim).
+  _preload=""
   if [ -f "${MIR_EINTR_SHIM}" ]; then
-    LOMIRI_ENV+=("LD_PRELOAD=${MIR_EINTR_SHIM}")
+    _preload="${MIR_EINTR_SHIM}"
   else
     log "WARNING: ${MIR_EINTR_SHIM} is missing; the shell may abort on a signal"
   fi
+  if [ -f "${MIR_INPUT_SHIM}" ]; then
+    _preload="${_preload:+${_preload}:}${MIR_INPUT_SHIM}"
+  else
+    log "WARNING: ${MIR_INPUT_SHIM} is missing; Lomiri will report no pointer device"
+  fi
+  if [ -f "${CURSOR_SHIM}" ]; then
+    _preload="${_preload:+${_preload}:}${CURSOR_SHIM}"
+  else
+    log "WARNING: ${CURSOR_SHIM} is missing; pointer coordinates may drift"
+  fi
+  [ -n "${_preload}" ] && LOMIRI_ENV+=("LD_PRELOAD=${_preload}")
   env "${LOMIRI_ENV[@]}" "${LOMIRI_BIN}" --mode=full-shell \
     >"${XDG_RUNTIME_DIR}/lomiri.log" 2>&1 &
   LOMIRI_PID=$!
@@ -693,6 +780,7 @@ start_lomiri_shell() {
 }
 
 if [ -n "${LOMIRI_BIN}" ]; then
+  start_fake_systemd
   # A shell that cannot reach the outer server throws while creating its graphics
   # platform and dies within a second or two, which used to leave the desktop with
   # nothing but the compositor's background - a black screen with every process
@@ -701,6 +789,7 @@ if [ -n "${LOMIRI_BIN}" ]; then
   LOMIRI_ATTEMPT=0
   while [ "${LOMIRI_ATTEMPT}" -lt 3 ]; do
     LOMIRI_ATTEMPT=$((LOMIRI_ATTEMPT + 1))
+    write_stage "Starting Lomiri shell..."
     log "Starting Lomiri shell: ${LOMIRI_BIN} (nested on ${OUTER_DISPLAY}, attempt ${LOMIRI_ATTEMPT})"
     start_lomiri_shell
     [ -n "${LOMIRI_SOCKET}" ] && break
@@ -712,6 +801,9 @@ if [ -n "${LOMIRI_BIN}" ]; then
 
   if [ -n "${LOMIRI_SOCKET}" ]; then
     export WAYLAND_DISPLAY="$(basename "${LOMIRI_SOCKET}")"
+    # Tell the fake systemd manager which socket belongs to Lomiri's own Mir
+    # server so launcher apps attach to the shell, not to the outer compositor.
+    printf '%s\n' "${WAYLAND_DISPLAY}" >"${XDG_RUNTIME_DIR}/termub-lomiri-wayland" 2>/dev/null || true
     log "Lomiri is up (${LOMIRI_SOCKET})."
   else
     log "WARNING: the Lomiri shell did not come up after ${LOMIRI_ATTEMPT} attempts; only the compositor's background is on screen."
@@ -740,9 +832,9 @@ fi
 if [ ! -S /run/dbus/system_bus_socket ]; then
   log "WARNING: no system D-Bus: Lomiri cannot reach AccountsService/logind at all"
 fi
-log "Note: no logind/LightDM user session and no systemd user session in this guest;"
-log "Note: the shell runs session-less, with the clock indicator and one application"
-log "Note: started by this script. A wallpaper-only screen is this state."
+log "Note: no logind/LightDM user session in this guest; launcher apps are started"
+log "Note: through the fake systemd user manager (termub-fake-systemd.py), and the"
+log "Note: panel clock indicator is started by this script."
 
 # ---- 4b/4c. Desktop services, started once the desktop paints ---------------
 #
@@ -836,6 +928,7 @@ start_desktop_services() {
 # framebuffer; until then it is simply black, which is indistinguishable from a
 # desktop that failed to start. So watch the framebuffer the bridge writes and
 # say so in the session log, with the bridge's own log when nothing arrives.
+write_stage "Waiting for first frame..."
 log "Waiting for the first frame in ${FB_PATH}..."
 FRAME_ITER=0
 FRAME_REPORTED=0
@@ -861,6 +954,7 @@ while true; do
   case "${_seq:-x}" in ''|*[!0-9]*) _seq=0 ;; esac
   if [ "${_seq}" -gt 0 ] && [ "${FRAME_REPORTED}" = "0" ]; then
     FRAME_REPORTED=1
+    write_stage "Ready"
     log "Desktop frames are flowing (frame ${_seq}); the Android view is receiving them."
     start_desktop_services
   fi
