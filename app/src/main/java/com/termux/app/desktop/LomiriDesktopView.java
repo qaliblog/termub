@@ -145,6 +145,21 @@ public final class LomiriDesktopView extends View {
     private PointerMode mPointerMode = PointerMode.TOUCH;
 
     /**
+     * Callback used to ask the host Activity to show the Android soft keyboard when a tap
+     * lands inside a desktop application window (see {@link #requestSoftKeyboardFromTap}).
+     */
+    public interface SoftKeyboardRequester {
+        void onRequestSoftKeyboard(int guestX, int guestY);
+    }
+
+    @Nullable
+    private SoftKeyboardRequester mSoftKeyboardRequester;
+
+    public void setSoftKeyboardRequester(@Nullable SoftKeyboardRequester requester) {
+        mSoftKeyboardRequester = requester;
+    }
+
+    /**
      * Settings live in the app's SharedPreferences, not in the guest: the Ubuntu rootfs is
      * replaced wholesale when the runtime is reinstalled, and the pointer mode and desktop size
      * must survive that (and an APK update) instead of snapping back to the defaults.
@@ -269,10 +284,16 @@ public final class LomiriDesktopView extends View {
         mMenuTextPaint.setColor(Color.WHITE);
         mMenuTextPaint.setAntiAlias(true);
 
+        // Touch mode is permanent now (the mode-switching circle is disabled, see below).
+        // The old persisted pointer mode is deliberately ignored so an install that had
+        // selected drag mode before also comes back in touch mode.
+        /*
         String savedMode = getContext().getSharedPreferences(DESKTOP_PREFS, Context.MODE_PRIVATE)
             .getString(PREF_POINTER_MODE, null);
         if ("drag".equals(savedMode)) mPointerMode = PointerMode.DRAG;
         else if ("touch".equals(savedMode)) mPointerMode = PointerMode.TOUCH;
+        */
+        mPointerMode = PointerMode.TOUCH;
 
         initHandleSizes();
     }
@@ -495,13 +516,19 @@ public final class LomiriDesktopView extends View {
             }
         }
 
-        // Draw the desktop pointer on top of the frame so the user can see where
-        // touch/trackpad input lands. It moves only in response to real pointer events.
-        drawPointerCursor(canvas);
+        // Android-side cursor overlay: DISABLED. Lomiri draws its own cursor inside the
+        // guest (the MousePointer QML item), and that cursor is part of the captured frame the
+        // bridge publishes. Drawing a second arrow here on top of the frame put two pointers
+        // (a black guest cursor and a white Android one) at the same coordinates. The guest
+        // cursor is the real one - it carries the right shape per window (arrow, text beam,
+        // resize handles) and follows the bridge's pointer coordinates - so only it is shown.
+        // drawPointerCursor(canvas);
 
-        // The control circle is always on top: it must stay reachable over the guest's panel
-        // and over the loading spinner.
-        drawPointerHandle(canvas);
+        // White touch/drag mode-switch circle: DISABLED. Touch mode is now the permanent
+        // default and the desktop is operated directly through touch. The drawing code is kept
+        // commented out (and drawPointerHandle()/menu helpers below are left in place, unused)
+        // so it can be restored for future development without redesigning the view.
+        // drawPointerHandle(canvas);
     }
 
     private static int displayState(LomiriDesktopDisplay display) {
@@ -816,6 +843,8 @@ public final class LomiriDesktopView extends View {
                 mMenuDownItem = -1;
                 mLastMouseButtons = event.getButtonState();
 
+                // Mode-switch circle / menu interaction: DISABLED (touch mode is permanent).
+                /*
                 if (mMenuVisible) {
                     int item = menuItemAt(x, y);
                     if (item >= 0) {
@@ -836,6 +865,7 @@ public final class LomiriDesktopView extends View {
                     mTarget = TARGET_HANDLE;
                     return true;
                 }
+                */
 
                 mTarget = TARGET_DESKTOP;
                 LomiriDesktopDisplay pressed = mDisplay;
@@ -944,6 +974,8 @@ public final class LomiriDesktopView extends View {
                 mTwoFingerScroll = false;
                 mTarget = TARGET_NONE;
 
+                // Mode-switch circle / menu release handling: DISABLED (touch mode is permanent).
+                /*
                 if (target == TARGET_MENU) {
                     if (action == MotionEvent.ACTION_UP && mMenuDownItem >= 0
                             && menuItemAt(x, y) == mMenuDownItem) {
@@ -962,6 +994,7 @@ public final class LomiriDesktopView extends View {
                     invalidate();
                     return true;
                 }
+                */
 
                 if (target == TARGET_DESKTOP) {
                     if (mHeldButton != 0) {
@@ -977,6 +1010,7 @@ public final class LomiriDesktopView extends View {
                                 clickPointer(display,
                                     heldLong ? LomiriDesktopDisplay.POINTER_BUTTON_RIGHT
                                         : LomiriDesktopDisplay.POINTER_BUTTON_LEFT);
+                                if (!heldLong) requestSoftKeyboardFromTap(display);
                             } else if (mPointerMode == PointerMode.DRAG && heldLong) {
                                 clickPointer(display, LomiriDesktopDisplay.POINTER_BUTTON_RIGHT);
                             }
@@ -1114,6 +1148,27 @@ public final class LomiriDesktopView extends View {
         }
         display.sendTouch(LomiriDesktopDisplay.TOUCH_ACTION_DOWN, mPointerX, mPointerY, button);
         display.sendTouch(LomiriDesktopDisplay.TOUCH_ACTION_UP, mPointerX, mPointerY, button);
+    }
+
+    /**
+     * Ask the Activity for the Android soft keyboard after a tap inside the desktop.
+     *
+     * <p>The guest terminal (lomiri-terminal-app) is focused by the click, but it can only
+     * talk to the inner Wayland compositor - it cannot ask Android to open its IME. A tap on
+     * the desktop surface is therefore what requests the keyboard. Taps on the Lomiri launcher
+     * strip (left, 10 grid units wide) and on the top panel are not text-field taps and are
+     * ignored, so browsing the launcher does not pop the keyboard. The desktop output is scaled
+     * so that one grid unit is max(width, height) / 150 (matching GRID_UNIT_PX in the guest).
+     */
+    private void requestSoftKeyboardFromTap(@NonNull LomiriDesktopDisplay display) {
+        if (mSoftKeyboardRequester == null) return;
+        int frameWidth = display.getInputWidth();
+        int frameHeight = display.getInputHeight();
+        if (frameWidth <= 0 || frameHeight <= 0) return;
+        int gridUnit = Math.max(4, Math.round(Math.max(frameWidth, frameHeight)
+            / (float) 150f));
+        if (mPointerX < 10 * gridUnit || mPointerY < 2 * gridUnit) return;
+        mSoftKeyboardRequester.onRequestSoftKeyboard(mPointerX, mPointerY);
     }
 
     private static int clamp(int value, int min, int max) {

@@ -77,24 +77,30 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     private static final String DESKTOP_SESSION_NAME = "termub-desktop";
 
     /**
-     * Longest edge the guest renders its desktop at. The compositor is software rendered and
-     * every capture copies the whole output into shared memory, so the per-frame cost grows
-     * with the area; 800 keeps the desktop legible (about 400x800 portrait, 800x400 landscape)
-     * while cutting the pixel count several times compared with a full phone surface.
-     */
-    /**
-     * Guest output sizes, in pixels.
+     * Longest edge of the guest desktop output, in pixels.
      *
-     * <p>Portrait uses a 600 px tall output (~336x600 here) and landscape a 300 px tall one
-     * (~981x300 here); the width always follows the desktop surface's own aspect ratio so the
-     * frame fills the whole area. A screen-shaped output instead letterboxed it with black bars
-     * left and right, which is exactly what it looked like before.
+     * <p>The guest renders into a software (llvmpipe) compositor and every capture copies the
+     * whole output into shared memory, so the pixel count is the per-frame cost. The previous
+     * 600 px portrait / 300 px landscape outputs (340x600, 906x300 on the POCO X6 Pro) were
+     * upscaled about 3.6x to the phone surface and text looked soft. A 1200 px long edge renders
+     * the same layout at twice the sharpness while keeping the physical UI size unchanged (the
+     * Lomiri grid unit is scaled with the output, see GRID_UNIT_PX in termub-desktop-session),
+     * and keeps the pixel count at about 0.8 MP portrait / 0.5 MP landscape - practical for
+     * llvmpipe. Both orientations are derived from the same long edge, so DPI stays consistent
+     * across rotation.
      */
-    private static final int DESKTOP_PORTRAIT_HEIGHT = 600;
-    private static final int DESKTOP_LANDSCAPE_HEIGHT = 300;
+    private static final int DESKTOP_MAX_EDGE = 1200;
+    /** Desktop grid unit (GRID_UNIT_PX) that matches DESKTOP_MAX_EDGE: 1200/150 = 8. */
+    private static final float DESKTOP_MAX_EDGE_PER_GU = 150f;
 
     /**
-     * Ask the compositor to turn its output a quarter turn, and watch for the result.
+     * Ask the guest's outer Mir server to resize its virtual output in place, and watch for
+     * the result. The patched virtual display platform (`mir-virtual-resize`) applies the
+     * request as a live display configuration change; the nested Lomiri shell and the bridge
+     * follow the new output size, so the running desktop, its windows and its applications
+     * stay alive across the rotation. The Ctrl-Alt-Right shortcut this used before never
+     * worked through the virtual keyboard (and restarted the whole guest in the end); the
+     * restart is kept only as a fallback when the live request is not honoured.
      */
     private void requestRotation(int gw, int gh) {
         if (mDisplay == null) return;
@@ -102,16 +108,21 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         mFastRotationStartedAt = SystemClock.elapsedRealtime();
         mFastRotationTargetWidth = gw;
         mFastRotationTargetHeight = gh;
-        Log.i(LOG_TAG, "Sending Ctrl-Alt-Right to the compositor to rotate its output to " + gw
-            + "x" + gh);
-        mDisplay.sendKey(true, KEY_ROTATE, MOD_CTRL | MOD_ALT);
-        mDisplay.sendKey(false, KEY_ROTATE, MOD_CTRL | MOD_ALT);
+        if (mDisplay.requestOutputResize(gw, gh)) {
+            Log.i(LOG_TAG, "Requested a live output resize to " + gw + "x" + gh
+                + " (the desktop session stays alive)");
+        } else {
+            Log.w(LOG_TAG, "Could not write the live resize request; restarting the desktop instead");
+            mFastRotationPending = false;
+            restartSession(gw, gh);
+            return;
+        }
         scheduleSurfaceCheck();
     }
 
     /**
-     * Resolve a rotation that was handed to the compositor: keep it if the guest is now
-     * producing frames of the requested orientation, restart the desktop if it never does.
+     * Resolve a rotation that was handed to the guest: keep it if the guest now produces frames
+     * at the requested size, restart the desktop if it never does.
      */
     private void checkFastRotation() {
         if (!mFastRotationPending || mDisplay == null) return;
@@ -120,15 +131,15 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         int frameWidth = mDisplay.getFrameWidth();
         int frameHeight = mDisplay.getFrameHeight();
         if (frameWidth > 0 && frameHeight > 0
-                && (frameWidth > frameHeight)
-                    == (mFastRotationTargetWidth > mFastRotationTargetHeight)) {
+                && Math.abs(frameWidth - mFastRotationTargetWidth) <= 8
+                && Math.abs(frameHeight - mFastRotationTargetHeight) <= 8) {
             mFastRotationPending = false;
             mSessionGeometryWidth = frameWidth;
             mSessionGeometryHeight = frameHeight;
             mSettledWidth = mFastRotationTargetWidth;
             mSettledHeight = mFastRotationTargetHeight;
             rememberGeometry(frameWidth, frameHeight);
-            Log.i(LOG_TAG, "Desktop rotated without restarting the guest (the guest now renders "
+            Log.i(LOG_TAG, "Desktop resized live without restarting the guest (the guest now renders "
                 + frameWidth + "x" + frameHeight + ")");
             return;
         }
@@ -137,7 +148,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         if (elapsed < FAST_ROTATION_TIMEOUT_MS) return;
 
         mFastRotationPending = false;
-        Log.w(LOG_TAG, "The compositor did not rotate its output within "
+        Log.w(LOG_TAG, "The compositor did not resize its output within "
             + FAST_ROTATION_TIMEOUT_MS + "ms; restarting the desktop instead");
         restartSession(mFastRotationTargetWidth, mFastRotationTargetHeight);
     }
@@ -185,6 +196,8 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     private LomiriDesktopView mDesktopSurface;
     private ExtraKeysView mExtraKeysView;
     private boolean mSoftKeyboardVisible;
+    /** True while the device is in landscape; selects the one-row landscape mini-keyboard. */
+    private boolean mLandscape;
     private TermuxAppSharedProperties mProperties;
     private TermuxAppSharedPreferences mPreferences;
     private float mDefaultExtraKeysRowHeightPx;
@@ -223,8 +236,8 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     /** Mir modifier bits the bridge presses around the key (see termub-mir-bridge.c). */
     private static final int MOD_CTRL = 1;
     private static final int MOD_ALT = 2;
-    /** How long the compositor gets to turn its output before the desktop is restarted. */
-    private static final long FAST_ROTATION_TIMEOUT_MS = 3000L;
+    /** How long the compositor gets to apply the live output resize before the desktop is restarted. */
+    private static final long FAST_ROTATION_TIMEOUT_MS = 1500L;
     /** A rotation handed to the compositor whose new shape has not been seen yet. */
     private boolean mFastRotationPending;
     private long mFastRotationStartedAt;
@@ -340,6 +353,10 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
         mDesktopSurface = findViewById(R.id.lomiri_desktop_surface);
         mDesktopSurface.setDisplay(mDisplay);
+        // Tapping inside a desktop application window (the guest terminal, a settings field,
+        // ...) asks for the Android soft keyboard; taps on the launcher strip or the panel are
+        // filtered out by the view so unrelated desktop taps do not pop the keyboard.
+        mDesktopSurface.setSoftKeyboardRequester((gx, gy) -> showSoftKeyboard());
         mDesktopSurface.requestFocus();
 
         // The guest renders at exactly the size of this view, and a rotation changes it. The
@@ -359,6 +376,8 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
                 syncSessionToSurface();
         });
 
+        mLandscape = getResources().getConfiguration().orientation
+            == Configuration.ORIENTATION_LANDSCAPE;
         setUpMiniKeyboard();
 
         findViewById(R.id.lomiri_desktop_terminal_button).setOnClickListener(v -> openTerminal());
@@ -400,11 +419,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
                     imm.hideSoftInputFromWindow(mDesktopSurface.getWindowToken(), 0);
                     mSoftKeyboardVisible = false;
                 } else {
-                    mDesktopSurface.requestFocus();
-                    if (!imm.showSoftInput(mDesktopSurface, InputMethodManager.SHOW_IMPLICIT)) {
-                        imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0);
-                    }
-                    mSoftKeyboardVisible = true;
+                    showSoftKeyboard();
                 }
             }
 
@@ -430,12 +445,36 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         container.setVisibility(View.VISIBLE);
     }
 
+    /** Show the Android soft keyboard and keep the desktop view focused so IME text reaches it. */
+    private void showSoftKeyboard() {
+        if (mDesktopSurface == null) return;
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm == null) return;
+        mDesktopSurface.requestFocus();
+        if (!imm.showSoftInput(mDesktopSurface, InputMethodManager.SHOW_IMPLICIT)) {
+            imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0);
+        }
+        mSoftKeyboardVisible = true;
+    }
+
+    /**
+     * Landscape mini-keyboard row: exactly Tab, Ctrl, Alt, Left, Up, Down, Right, Esc in one row.
+     * Portrait keeps the termux.properties layout (unchanged).
+     */
+    private static final String LANDSCAPE_EXTRA_KEYS =
+        "[[\"TAB\",\"CTRL\",\"ALT\",\"LEFT\",\"UP\",\"DOWN\",\"RIGHT\",\"ESC\"]]";
+
     /** Build {@link ExtraKeysInfo} from termux.properties, mirroring the terminal's logic. */
     @Nullable
     private ExtraKeysInfo buildExtraKeysInfo() {
         try {
+            String extraKeysStyle = (String) mProperties.getInternalPropertyValue(
+                TermuxPropertyConstants.KEY_EXTRA_KEYS_STYLE, true);
+            if (mLandscape) {
+                return new ExtraKeysInfo(LANDSCAPE_EXTRA_KEYS, extraKeysStyle,
+                    ExtraKeysConstants.CONTROL_CHARS_ALIASES);
+            }
             String extraKeys = (String) mProperties.getInternalPropertyValue(TermuxPropertyConstants.KEY_EXTRA_KEYS, true);
-            String extraKeysStyle = (String) mProperties.getInternalPropertyValue(TermuxPropertyConstants.KEY_EXTRA_KEYS_STYLE, true);
             return new ExtraKeysInfo(extraKeys, extraKeysStyle, ExtraKeysConstants.CONTROL_CHARS_ALIASES);
         } catch (JSONException e) {
             Logger.logStackTraceWithMessage(LOG_TAG, "Could not build extra keys info", e);
@@ -798,6 +837,24 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         mGeometryDiagReason = null;
 
         TermuxSession session = runningDesktopSession();
+        // An Activity can be recreated (or reopened) while the guest session is still alive:
+        // TermuxService keeps the session, and the framebuffer header keeps the geometry. Adopt
+        // that geometry instead of treating the session as not started - otherwise the check
+        // below starts a second session and kills the running desktop.
+        if (mSessionGeometryWidth == 0 && session != null) {
+            int liveWidth = mDisplay.getFrameWidth();
+            int liveHeight = mDisplay.getFrameHeight();
+            if (liveWidth <= 0 || liveHeight <= 0) {
+                liveWidth = mDisplay.getGeometryWidth();
+                liveHeight = mDisplay.getGeometryHeight();
+            }
+            if (liveWidth > 0 && liveHeight > 0 && mDisplay.fitsGeometry(liveWidth, liveHeight)) {
+                mSessionGeometryWidth = liveWidth;
+                mSessionGeometryHeight = liveHeight;
+                Log.i(LOG_TAG, "Reattached to the running desktop session (" + liveWidth + "x"
+                    + liveHeight + ")");
+            }
+        }
         boolean started = mSessionGeometryWidth > 0;
         boolean sameOrientation = started
             && (mSessionGeometryWidth <= mSessionGeometryHeight) == (gw <= gh);
@@ -1098,6 +1155,28 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         return super.onKeyDown(keyCode, event);
     }
 
+    /**
+     * Back sends TermUB to the background; it must not close the desktop session.
+     *
+     * <p>Finishing the Activity used to unbind the service and close the framebuffer mapping;
+     * reopening the app then started a fresh guest session and lost every open window and
+     * terminal. Keeping the Activity/task alive preserves the session and its processes, and
+     * resuming the app simply reattaches the view to the still-running desktop.
+     */
+    @Override
+    public void onBackPressed() {
+        if (mDesktopSurface != null && mSoftKeyboardVisible) {
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(mDesktopSurface.getWindowToken(), 0);
+                mSoftKeyboardVisible = false;
+                return;
+            }
+        }
+        Log.i(LOG_TAG, "Back pressed: moving TermUB to the background; the desktop session stays alive");
+        moveTaskToBack(true);
+    }
+
     @Override
     protected void onDestroy() {
         // No pending geometry check or watchdog may run against a display that is being closed.
@@ -1157,10 +1236,16 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             return null;
         }
 
-        int targetHeight = screenPortrait ? DESKTOP_PORTRAIT_HEIGHT : DESKTOP_LANDSCAPE_HEIGHT;
-        int gw = Math.round(surfaceWidth * (targetHeight / (float) surfaceHeight));
-        int gh = targetHeight;
+        // Scale the whole surface down so its longest edge is DESKTOP_MAX_EDGE. Using the same
+        // long-edge target in both orientations keeps the desktop DPI consistent across rotation
+        // and gives the guest the surface's exact aspect ratio, so no frame is letterboxed or
+        // stretched.
+        int longEdge = Math.max(surfaceWidth, surfaceHeight);
+        float scale = DESKTOP_MAX_EDGE / (float) longEdge;
+        int gw = Math.round(surfaceWidth * scale);
+        int gh = Math.round(surfaceHeight * scale);
         if (gw < 16) gw = 16;
+        if (gh < 16) gh = 16;
         // Even sizes keep the stride and the aspect round; nothing in the pipeline needs 16.
         gw += gw & 1;
         gh += gh & 1;
@@ -1307,6 +1392,12 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         super.onConfigurationChanged(newConfig);
         Log.i(LOG_TAG, "Configuration changed: orientation " + newConfig.orientation
             + " " + newConfig.screenWidthDp + "x" + newConfig.screenHeightDp + "dp");
+        // Landscape uses the one-row mini-keyboard; portrait keeps the existing two-row layout.
+        boolean landscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        if (landscape != mLandscape) {
+            mLandscape = landscape;
+            setUpMiniKeyboard();
+        }
         scheduleSurfaceCheck();
     }
 }

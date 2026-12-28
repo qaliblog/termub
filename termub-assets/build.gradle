@@ -1198,6 +1198,12 @@ task prepareTermUBDesktopAssets {
             'Launcher.qml'             : 'usr/share/lomiri/Launcher/Launcher.qml',
             'Stage.qml'                : 'usr/share/lomiri/Stage/Stage.qml',
             'terminal.ubports.conf'    : 'root/.config/terminal.ubports/terminal.ubports.conf',
+            // Patched Mir virtual display platform: watches /run/termub/display-resize
+            // and applies live output resizes so rotation keeps the session alive.
+            'server-virtual.so.23'     : 'usr/lib/aarch64-linux-gnu/mir/server-platform/server-virtual.so.23',
+            // Patched Mir Wayland display platform: live output surface resize and
+            // wl_output mode replacement so the nested Mir server follows Android rotation.
+            'graphics-wayland.so.23'   : 'usr/lib/aarch64-linux-gnu/mir/server-platform/graphics-wayland.so.23',
         ]
         def stagedOverlayFiles = []
         guestOverlayFiles.each { String srcName, String destRel ->

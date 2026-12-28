@@ -125,7 +125,8 @@ cp "${SESSION_SCRIPT}" "${STAGE_DIR}/termub-desktop-session"
 DESKTOP_OVERLAY_DIR="${SCRIPT_DIR}/desktop-overlay"
 if [ -d "${DESKTOP_OVERLAY_DIR}" ]; then
   for _ov in termub-fake-systemd.py termub-cursor-shim.so termub-udev-input-shim.so \
-             OrientedShell.qml Launcher.qml Stage.qml terminal.ubports.conf; do
+             OrientedShell.qml Launcher.qml Stage.qml terminal.ubports.conf \
+             server-virtual.so.23 graphics-wayland.so.23; do
     if [ -f "${DESKTOP_OVERLAY_DIR}/${_ov}" ]; then
       cp "${DESKTOP_OVERLAY_DIR}/${_ov}" "${STAGE_DIR}/"
     fi
@@ -814,6 +815,16 @@ for _ov in termub-fake-systemd.py termub-cursor-shim.so; do
 done
 if [ -f /bridge/termub-udev-input-shim.so ]; then
   install -m 0755 /bridge/termub-udev-input-shim.so /rootfs/usr/local/lib/termub-udev-input-shim.so
+fi
+# Patched Mir virtual display platform (live output resize for rotation).
+if [ -f /bridge/server-virtual.so.23 ]; then
+  mkdir -p /rootfs/usr/lib/aarch64-linux-gnu/mir/server-platform
+  install -m 0755 /bridge/server-virtual.so.23 /rootfs/usr/lib/aarch64-linux-gnu/mir/server-platform/server-virtual.so.23
+fi
+# Patched Mir Wayland display platform (live nested output resize).
+if [ -f /bridge/graphics-wayland.so.23 ]; then
+  mkdir -p /rootfs/usr/lib/aarch64-linux-gnu/mir/server-platform
+  install -m 0755 /bridge/graphics-wayland.so.23 /rootfs/usr/lib/aarch64-linux-gnu/mir/server-platform/graphics-wayland.so.23
 fi
 [ -f /bridge/OrientedShell.qml ] && cp /bridge/OrientedShell.qml /rootfs/usr/share/lomiri/OrientedShell.qml
 [ -f /bridge/Launcher.qml ] && cp /bridge/Launcher.qml /rootfs/usr/share/lomiri/Launcher/Launcher.qml

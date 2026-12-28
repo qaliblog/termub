@@ -277,13 +277,17 @@ static int setup_framebuffer(struct bridge *b, const char *path, uint32_t width,
             return -1;
         }
         /* Re-stat: the file is now exactly `wanted`, and that is the most that can be mapped. */
-        if (fstat(b->fb_fd, &st) == 0) b->fb_capacity = (size_t)st.st_size;
-    } else {
-        b->fb_capacity = (size_t)st.st_size;
+        if (fstat(b->fb_fd, &st) == 0) st.st_size = (off_t)wanted;
     }
+    b->fb_capacity = (size_t)st.st_size;
     if (b->fb_capacity < wanted) b->fb_capacity = wanted;
-    b->fb_size = wanted;
-    b->fb_map = mmap(NULL, wanted, PROT_READ | PROT_WRITE, MAP_SHARED, b->fb_fd, 0);
+    /* Map the WHOLE framebuffer file, not only the first session's frame. The app
+       preallocates the file for both orientations and for live output resizes; mapping
+       just `wanted` meant that after a live resize the pixel copy wrote past the end of
+       the mapping and killed the bridge with SIGSEGV (reproduced on the device: resize
+       340x600 -> 680x1200 followed by "Segmentation fault"). */
+    b->fb_size = b->fb_capacity;
+    b->fb_map = mmap(NULL, b->fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, b->fb_fd, 0);
     if (b->fb_map == MAP_FAILED) {
         log_msg("mmap(%s) failed: %s", path, strerror(errno));
         return -1;

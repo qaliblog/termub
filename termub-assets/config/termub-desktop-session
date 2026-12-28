@@ -29,14 +29,30 @@ set -u
 
 # Elapsed-time stamps per line: the guest come-up is a chain of dependent stages,
 # and only timestamps on every line show which stage actually owns the seconds.
-SESSION_T0_NS="$(date +%s%N)"
+#
+# Stamps come from Bash's EPOCHREALTIME variable and printf's %(…)T time format: both
+# are builtins. The previous version spawned two `date` processes per log line, and
+# under proot every process spawn is a chain of trapped syscalls - about 40 spawns
+# during a start, which measured roughly half a second of the critical path.
+SESSION_T0_US=0
+if [ -n "${EPOCHREALTIME:-}" ]; then
+  SESSION_T0_US=$(( 10#${EPOCHREALTIME/./} ))
+fi
 log() {
-  local _now _elapsed
-  _now="$(date +%s%N)"
-  case "${_now}" in ""|*[!0-9]*) _now="${SESSION_T0_NS}" ;; esac
-  _elapsed=$(( (_now - SESSION_T0_NS) / 1000000 ))
-  printf 'TermUB desktop[guest] %s (+%d.%03ds): %s\n' "$(date '+%H:%M:%S.%3N')" \
-    "$((_elapsed / 1000))" "$((_elapsed % 1000))" "$*"
+  local _us=0 _sec _hms _ms _elapsed
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    _us=$(( 10#${EPOCHREALTIME/./} ))
+  fi
+  if [ "${SESSION_T0_US}" -gt 0 ] && [ "${_us}" -gt 0 ]; then
+    _sec=$(( _us / 1000000 ))
+    _ms=$(( (_us / 1000) % 1000 ))
+    _elapsed=$(( (_us - SESSION_T0_US) / 1000 ))
+    printf -v _hms '%(%H:%M:%S)T' "${_sec}"
+    printf 'TermUB desktop[guest] %s.%03d (+%d.%03ds): %s\n' "${_hms}" "${_ms}" \
+      "$((_elapsed / 1000))" "$((_elapsed % 1000))" "$*"
+  else
+    printf 'TermUB desktop[guest] %s (+0.000s): %s\n' "$(date '+%H:%M:%S')" "$*"
+  fi
 }
 
 FB_PATH="${TERMUB_DESKTOP_FB:-/run/termub/fb.buf}"
@@ -98,14 +114,18 @@ wait_for_new_socket() {
 # evaluated in order: a definition further down is not available when the session
 # and system buses above are set up.
 socket_accepts_connections() {
-  local sock="$1"
+  local sock="$1" suffix _num _ref _proto _flags _type _st _inode _path
   [ -S "${sock}" ] || return 1
+  suffix="/${sock##*/}"
   if [ -r /proc/net/unix ]; then
-    awk -v suffix="/$(basename "${sock}")" '
-      index($8, suffix) == length($8) - length(suffix) + 1 && $4 ~ /^0001/ { found = 1 }
-      END { exit(found ? 0 : 1) }
-    ' /proc/net/unix 2>/dev/null && return 0
-    return 1
+    # Pure-bash scan of the kernel socket table: awk was another process spawn on
+    # every 20 ms poll (both compositor and bus readiness use this helper).
+    while read -r _num _ref _proto _flags _type _st _inode _path; do
+      case "${_flags}" in 0001*) ;; *) continue ;; esac
+      case "${_path}" in *"${suffix}") return 0 ;; esac
+    done < /proc/net/unix 2>/dev/null
+    # A failed redirect of /proc/net/unix must not be mistaken for "not listening".
+    [ -r /proc/net/unix ] && return 1
   fi
   # No socket table to read: fall back to a real connect.
   [ -n "${PYTHON_BIN}" ] || return 0
@@ -460,21 +480,23 @@ printf '%s %s\n' "${WIDTH}" "${HEIGHT}" >"${GEOMETRY_STATE}" 2>/dev/null || true
 # loop measured ~3s on every rotation (the geometry-to-Mir gap). procps' pkill
 # treats its -f argument as an extended regular expression, so alternation is
 # supported, and `lomiri` alone also matches lomiri-system-compositor.
-pkill -f 'termub-mir-bridge|lomiri|mir_demo_server|termub-fake-systemd' 2>/dev/null || true
-
 # Wait for the LIVE ones to actually be gone instead of sleeping a flat second.
-# A fresh start has nothing to kill and pays nothing; a rotation needs the old
-# compositor gone before the new one binds the same socket.
+# A fresh start has nothing to kill and pays nothing; only when pkill matched
+# something is the ps loop run at all (one ps scan under proot costs ~0.1s, and
+# starting the same size with nothing to clean is the common case after a Back
+# or a cold start).
 #
 # The check looks at ps' state column and ignores zombies: a killed compositor
 # often lingers as <defunct> until its parent reaps it, and pgrep -f counts
 # zombies, which forced this loop to its full cap (21 pgrep scans of /proc under
 # proot ≈ 2.2s of every rotation) even though a zombie holds no socket and no CPU.
 # The [x] brackets keep awk from pattern-matching its own command line.
-for _ in $(seq 1 20); do
-  ps -eo stat=,args= 2>/dev/null | awk '$1 !~ /^Z/ && ($0 ~ /[t]ermub-mir-bridge/ || $0 ~ /[m]ir_demo_server/ || $0 ~ /[l]omiri/) { n++ } END { exit (n > 0 ? 0 : 1) }' || break
-  sleep 0.02
-done
+if pkill -f 'termub-mir-bridge|lomiri|mir_demo_server|termub-fake-systemd' 2>/dev/null; then
+  for _ in $(seq 1 20); do
+    ps -eo stat=,args= 2>/dev/null | awk '$1 !~ /^Z/ && ($0 ~ /[t]ermub-mir-bridge/ || $0 ~ /[m]ir_demo_server/ || $0 ~ /[l]omiri/) { n++ } END { exit (n > 0 ? 0 : 1) }' || break
+    sleep 0.02
+  done
+fi
 log "No leftover compositor processes remain";
 
 # A killed compositor leaves its socket (and lock file) behind, and a leftover
@@ -695,6 +717,17 @@ start_fake_systemd() {
 LOMIRI_SOCKET=""
 start_lomiri_shell() {
   LOMIRI_SOCKET=""
+  # The grid unit scales Lomiri's whole UI: at GRID_UNIT_PX=8 the shell draws the same
+  # physical element size as before at a 600 px output (4) or a 1200 px output (8), i.e.
+  # doubling the output resolution with the grid unit doubles sharpness and leaves text and
+  # touch targets the same physical size on the phone. Derive it from the output's long edge
+  # (max(width,height)/150), so live resize between portrait and landscape keeps the DPI
+  # consistent, and never go below 4. The modified OrientedShell.qml uses a 20gu minimum
+  # for Windowed mode, so 8 stays above the threshold in both orientations.
+  local _grid_long="${WIDTH:-1200}" _grid_unit
+  [ "${HEIGHT:-0}" -gt "${_grid_long}" ] 2>/dev/null && _grid_long="${HEIGHT}"
+  _grid_unit=$(( (${_grid_long} + 75) / 150 ))
+  [ "${_grid_unit}" -lt 4 ] && _grid_unit=4
   LOMIRI_ENV=(
     "LOMIRI_APP_LAUNCH_SYSTEMD_CGROUP_ROOT=${CGROUP_ROOT}"
     "MIR_SERVER_WAYLAND_HOST=${OUTER_DISPLAY}"
@@ -740,11 +773,7 @@ start_lomiri_shell() {
     # Lomiri is a phone shell scaled by its own grid; letting Qt add a high-DPI factor on
     # top of that makes it render (and then downscale) a larger scene for nothing.
     "QT_ENABLE_HIGHDPI_SCALING=0"
-    # OrientedShell.qml forces usage-mode back to Staged whenever min(width, height) <= 60gu.
-    # At the default GRID_UNIT_PX=8, 60gu is 480px - larger than both our portrait width (340)
-    # and landscape height (300) - which permanently hides the left-side launcher. Setting
-    # GRID_UNIT_PX=4 keeps 60gu at 240px so Windowed mode and the launcher stay enabled.
-    "GRID_UNIT_PX=${TERMUB_GRID_UNIT_PX:-4}"
+    "GRID_UNIT_PX=${TERMUB_GRID_UNIT_PX:-${_grid_unit}}"
     # The shim reports the bridge's virtual pointer to InputInfo and fabricates the
     # fixture sysfs tree it lists; the path is relative to the shared run directory.
     "TERMUB_VIRTUAL_INPUT_SYSPATH=${FAKE_INPUT_SYSPATH}"

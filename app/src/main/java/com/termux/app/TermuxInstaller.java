@@ -946,6 +946,34 @@ public final class TermuxInstaller {
                             Logger.logWarn(LOG_TAG, "No bundled udev input shim: " + e.getMessage());
                         }
 
+                        // Patched Mir virtual display platform: applies a live output resize
+                        // when the Android app writes /run/termub/display-resize, so a rotation
+                        // does not need to restart Mir/Lomiri (see mir-virtual-resize).
+                        try {
+                            File serverVirtual = new File(ubuntuRoot,
+                                "usr/lib/aarch64-linux-gnu/mir/server-platform/server-virtual.so.23");
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/lib/aarch64-linux-gnu/mir/server-platform/server-virtual.so.23",
+                                serverVirtual);
+                            setExecutable(serverVirtual);
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled virtual display platform: " + e.getMessage());
+                        }
+
+                        // Patched Mir Wayland display platform: resizes the nested output
+                        // surface in place so QtMir/Lomiri follow Android rotation without
+                        // restarting the desktop session.
+                        try {
+                            File graphicsWayland = new File(ubuntuRoot,
+                                "usr/lib/aarch64-linux-gnu/mir/server-platform/graphics-wayland.so.23");
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/lib/aarch64-linux-gnu/mir/server-platform/graphics-wayland.so.23",
+                                graphicsWayland);
+                            setExecutable(graphicsWayland);
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled wayland display platform: " + e.getMessage());
+                        }
+
                         try {
                             File lomiriDir = new File(ubuntuRoot, "usr/share/lomiri");
                             extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR

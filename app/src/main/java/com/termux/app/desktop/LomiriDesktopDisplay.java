@@ -329,6 +329,41 @@ public final class LomiriDesktopDisplay {
     }
 
     /**
+     * Ask the guest's outer Mir server to resize its virtual output in place, without
+     * restarting the desktop session. The patched virtual display platform (`mir-virtual-resize`)
+     * watches this runtime directory and applies `resize WxH` as a live display configuration
+     * change; the nested Lomiri shell and the bridge follow the new output size. The request is
+     * written to a temporary file and renamed into place so the watcher never reads a partial
+     * request.
+     *
+     * @return whether the request was written (the caller waits for the frame size to change).
+     */
+    public boolean requestOutputResize(int width, int height) {
+        File parent = mFramebufferFile.getParentFile();
+        if (parent == null || width <= 0 || height <= 0) return false;
+        File tmp = new File(parent, "display-resize.tmp");
+        File dst = new File(parent, "display-resize");
+        byte[] request = ("resize " + width + "x" + height + "\n")
+            .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        try {
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                out.write(request);
+                out.flush();
+            }
+            if (tmp.renameTo(dst)) return true;
+            // Rename can fail on a filesystem that does not replace an existing destination:
+            // removing the old request first is still atomic enough for the watcher.
+            if (dst.exists() && !dst.delete()) {
+                Log.w(LOG_TAG, "Could not replace the live resize request " + dst);
+            }
+            return tmp.renameTo(dst);
+        } catch (IOException e) {
+            Log.w(LOG_TAG, "Could not write the live resize request", e);
+            return false;
+        }
+    }
+
+    /**
      * Whether a new guest session is being started and the surface still shows the previous
      * session's frame (see {@link #mNewSessionPending}).
      */
@@ -548,6 +583,10 @@ public final class LomiriDesktopDisplay {
             mFrameBack = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
             mFrameWidth = width;
             mFrameHeight = height;
+            // A live output resize changes the geometry the producer publishes in place, so
+            // keep the geometry accessors (and the input coordinate bounds) in step with it.
+            mGeometryWidth = width;
+            mGeometryHeight = height;
             Log.i(LOG_TAG, "Frame surface: " + width + "x" + height);
         }
 
