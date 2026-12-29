@@ -364,6 +364,78 @@ public final class LomiriDesktopDisplay {
     }
 
     /**
+     * Whether the focused desktop application currently has an active text input.
+     *
+     * <p>The guest's text-input focus helper (installed as /usr/bin/maliit6-server and
+     * started by the session script) binds the nested Lomiri compositor's input-method
+     * protocol and writes a one-byte state file in the shared runtime directory: "1"
+     * when a terminal or a text field has focus, "0" for the wallpaper, launcher, app
+     * icons and non-text controls. Treat a missing or unreadable file as inactive.
+     */
+    public boolean isTextInputActive() {
+        File parent = mFramebufferFile.getParentFile();
+        if (parent == null) return false;
+        File stateFile = new File(parent, "text-input");
+        try (BufferedReader reader = new BufferedReader(new FileReader(stateFile))) {
+            String line = reader.readLine();
+            return line != null && line.trim().startsWith("1");
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Whether the guest pointer position lies inside the focused application's client area.
+     *
+     * <p>The patched Lomiri Stage publishes the focused app window's client rectangle to
+     * {@code focus.ini} in the shared runtime directory. Combining this with
+     * {@link #isTextInputActive()} lets the host open the keyboard only when a tap lands on a
+     * real text-input component inside a focused app window, and not when it lands on the
+     * wallpaper, launcher strip, panel or an icon (even if a background app still has an
+     * active text input).
+     */
+    public boolean isPointInFocusedWindow(int x, int y) {
+        File parent = mFramebufferFile.getParentFile();
+        if (parent == null) return false;
+        File focusFile = new File(parent, "focus.ini");
+        boolean valid = false;
+        float appX = 0f, appY = 0f, appWidth = 0f, appHeight = 0f;
+        try (BufferedReader reader = new BufferedReader(new FileReader(focusFile))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                line = line.trim();
+                int eq = line.indexOf('=');
+                if (eq <= 0) continue;
+                String key = line.substring(0, eq).trim();
+                String value = line.substring(eq + 1).trim();
+                switch (key) {
+                    case "valid":
+                        valid = value.equals("true") || value.equals("1");
+                        break;
+                    case "appX":
+                        appX = Float.parseFloat(value);
+                        break;
+                    case "appY":
+                        appY = Float.parseFloat(value);
+                        break;
+                    case "appWidth":
+                        appWidth = Float.parseFloat(value);
+                        break;
+                    case "appHeight":
+                        appHeight = Float.parseFloat(value);
+                        break;
+                    default:
+                        break;
+                }
+            }
+        } catch (Exception ignored) {
+            return false;
+        }
+        if (!valid || appWidth <= 0f || appHeight <= 0f) return false;
+        return x >= appX && x < appX + appWidth && y >= appY && y < appY + appHeight;
+    }
+
+    /**
      * Whether a new guest session is being started and the surface still shows the previous
      * session's frame (see {@link #mNewSessionPending}).
      */

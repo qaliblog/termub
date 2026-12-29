@@ -145,11 +145,13 @@ public final class LomiriDesktopView extends View {
     private PointerMode mPointerMode = PointerMode.TOUCH;
 
     /**
-     * Callback used to ask the host Activity to show the Android soft keyboard when a tap
-     * lands inside a desktop application window (see {@link #requestSoftKeyboardFromTap}).
+     * Callback used to tell the host Activity whether the focused desktop application has an
+     * active text input (terminal or text field), so the Android soft keyboard opens only for
+     * real text inputs. The guest publishes this state; see
+     * {@link LomiriDesktopDisplay#isTextInputActive()}.
      */
     public interface SoftKeyboardRequester {
-        void onRequestSoftKeyboard(int guestX, int guestY);
+        void onTextInputFocusChanged(boolean textInputActive);
     }
 
     @Nullable
@@ -158,6 +160,24 @@ public final class LomiriDesktopView extends View {
     public void setSoftKeyboardRequester(@Nullable SoftKeyboardRequester requester) {
         mSoftKeyboardRequester = requester;
     }
+
+    /** How long the guest gets to finish a focus change before its text-input state is read. */
+    private static final long TEXT_INPUT_CHECK_DELAY_MS = 150L;
+    @Nullable
+    private LomiriDesktopDisplay mKeyboardCheckDisplay;
+    private int mKeyboardCheckX;
+    private int mKeyboardCheckY;
+    private final Runnable mKeyboardCheck = () -> {
+        LomiriDesktopDisplay display = mKeyboardCheckDisplay;
+        if (display == null || mSoftKeyboardRequester == null) return;
+        // Only open the keyboard when the focused application has an active text input AND
+        // the tap landed inside that application's client area. A tap on the wallpaper,
+        // launcher, panel or an icon never opens it, even while a background window still
+        // has its text input focused.
+        boolean show = display.isTextInputActive()
+            && display.isPointInFocusedWindow(mKeyboardCheckX, mKeyboardCheckY);
+        mSoftKeyboardRequester.onTextInputFocusChanged(show);
+    };
 
     /**
      * Settings live in the app's SharedPreferences, not in the guest: the Ubuntu rootfs is
@@ -334,6 +354,7 @@ public final class LomiriDesktopView extends View {
         // The handle keeps its position across a return to the desktop: it is the user's
         // placement, not a per-attach default. Only the open menu is dismissed.
         mMenuVisible = false;
+        removeCallbacks(mKeyboardCheck);
         releaseHeldButtonIfNeeded();
         stopRenderThread();
         super.onDetachedFromWindow();
@@ -797,6 +818,7 @@ public final class LomiriDesktopView extends View {
                         if (mHeldButton == button) mHeldButton = 0;
                         display.sendTouch(LomiriDesktopDisplay.TOUCH_ACTION_UP,
                             mPointerX, mPointerY, button);
+                        scheduleTextInputCheck(display);
                     }
                 }
                 return true;
@@ -1010,7 +1032,7 @@ public final class LomiriDesktopView extends View {
                                 clickPointer(display,
                                     heldLong ? LomiriDesktopDisplay.POINTER_BUTTON_RIGHT
                                         : LomiriDesktopDisplay.POINTER_BUTTON_LEFT);
-                                if (!heldLong) requestSoftKeyboardFromTap(display);
+                                if (!heldLong) scheduleTextInputCheck(display);
                             } else if (mPointerMode == PointerMode.DRAG && heldLong) {
                                 clickPointer(display, LomiriDesktopDisplay.POINTER_BUTTON_RIGHT);
                             }
@@ -1151,24 +1173,18 @@ public final class LomiriDesktopView extends View {
     }
 
     /**
-     * Ask the Activity for the Android soft keyboard after a tap inside the desktop.
-     *
-     * <p>The guest terminal (lomiri-terminal-app) is focused by the click, but it can only
-     * talk to the inner Wayland compositor - it cannot ask Android to open its IME. A tap on
-     * the desktop surface is therefore what requests the keyboard. Taps on the Lomiri launcher
-     * strip (left, 10 grid units wide) and on the top panel are not text-field taps and are
-     * ignored, so browsing the launcher does not pop the keyboard. The desktop output is scaled
-     * so that one grid unit is max(width, height) / 150 (matching GRID_UNIT_PX in the guest).
+     * After a click, let the guest finish moving focus and then read whether the focused
+     * application has an active text input. The guest's helper publishes that state; the host
+     * opens the soft keyboard only when it is true, and hides it when focus lands on the
+     * wallpaper, launcher, an icon or a non-text control.
      */
-    private void requestSoftKeyboardFromTap(@NonNull LomiriDesktopDisplay display) {
+    private void scheduleTextInputCheck(@NonNull LomiriDesktopDisplay display) {
         if (mSoftKeyboardRequester == null) return;
-        int frameWidth = display.getInputWidth();
-        int frameHeight = display.getInputHeight();
-        if (frameWidth <= 0 || frameHeight <= 0) return;
-        int gridUnit = Math.max(4, Math.round(Math.max(frameWidth, frameHeight)
-            / (float) 150f));
-        if (mPointerX < 10 * gridUnit || mPointerY < 2 * gridUnit) return;
-        mSoftKeyboardRequester.onRequestSoftKeyboard(mPointerX, mPointerY);
+        mKeyboardCheckDisplay = display;
+        mKeyboardCheckX = mPointerX;
+        mKeyboardCheckY = mPointerY;
+        removeCallbacks(mKeyboardCheck);
+        postDelayed(mKeyboardCheck, TEXT_INPUT_CHECK_DELAY_MS);
     }
 
     private static int clamp(int value, int min, int max) {

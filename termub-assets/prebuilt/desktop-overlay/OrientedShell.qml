@@ -82,7 +82,12 @@ Item {
         schema.id: "com.lomiri.keyboard.maliit"
     }
 
-    property int physicalOrientation: QtQuickWindow.Screen.orientation
+    // TermUB: the nested Mir Wayland screen does not update QScreen.orientation when the
+    // Android-driven output is resized live. The output geometry is authoritative: decide
+    // the physical orientation from the current screen dimensions so a live portrait <->
+    // landscape resize rotates the shell into the new shape instead of keeping portrait.
+    property int physicalOrientation: (root.height > 0 && root.width > root.height)
+        ? Qt.LandscapeOrientation : Qt.PortraitOrientation
     property bool orientationLocked: OrientationLock.enabled
     property var orientationLock: OrientationLock
 

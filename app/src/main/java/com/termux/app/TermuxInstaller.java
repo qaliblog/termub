@@ -946,6 +946,43 @@ public final class TermuxInstaller {
                             Logger.logWarn(LOG_TAG, "No bundled udev input shim: " + e.getMessage());
                         }
 
+                        // Text-input focus helper, installed under the path QtMir trusts for
+                        // input methods (/usr/bin/maliit6-server). It binds the nested Lomiri
+                        // compositor's input-method protocol and publishes focus state in
+                        // /run/termub/text-input so the Android keyboard opens only on real
+                        // text inputs.
+                        try {
+                            File inputState = new File(ubuntuRoot, "usr/bin/maliit6-server");
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/bin/maliit6-server", inputState);
+                            setExecutable(inputState);
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled text-input focus helper: " + e.getMessage());
+                        }
+
+                        // Shared clipboard helper: runs on Lomiri's Wayland socket and
+                        // exchanges framed UTF-8 text with the Android host's abstract socket.
+                        try {
+                            File clipboardHelper = new File(guestBinDir, "termub-clipboard");
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/local/bin/termub-clipboard", clipboardHelper);
+                            setExecutable(clipboardHelper);
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled clipboard helper: " + e.getMessage());
+                        }
+
+                        // Official Ubuntu Touch file manager packages for in-place upgrades
+                        // of rootfs images provisioned before the file manager was added.
+                        // The session script installs them once with dpkg when the binary
+                        // is absent; fresh rootfs images already contain the app.
+                        try {
+                            extractAssetDirectory(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/share/termub/filemanager",
+                                new File(ubuntuRoot, "usr/share/termub/filemanager"));
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled file manager packages: " + e.getMessage());
+                        }
+
                         // Patched Mir virtual display platform: applies a live output resize
                         // when the Android app writes /run/termub/display-resize, so a rotation
                         // does not need to restart Mir/Lomiri (see mir-virtual-resize).
@@ -1002,13 +1039,29 @@ public final class TermuxInstaller {
                                 if (!writeSeed) {
                                     byte[] existing = readFileBytes(conf);
                                     String text = new String(existing, "UTF-8");
-                                    if (text.contains("authenticationRequired=true")) {
-                                        String patched = text.replace(
+                                    String patched = text;
+                                    boolean changed = false;
+                                    if (patched.contains("authenticationRequired=true")) {
+                                        patched = patched.replace(
                                             "authenticationRequired=true",
                                             "authenticationRequired=false");
-                                        writeFileBytes(conf, patched.getBytes("UTF-8"));
+                                        changed = true;
                                         Logger.logInfo(LOG_TAG,
                                             "Patched terminal.ubports.conf authenticationRequired=false");
+                                    }
+                                    // Existing installs kept the old small default (12); bump
+                                    // the default to the readable 16. A user-chosen font
+                                    // size is left alone.
+                                    String larger = patched.replaceAll(
+                                        "(?m)^fontSize=12\\s*$", "fontSize=16");
+                                    if (!larger.equals(patched)) {
+                                        patched = larger;
+                                        changed = true;
+                                        Logger.logInfo(LOG_TAG,
+                                            "Patched terminal.ubports.conf fontSize=16");
+                                    }
+                                    if (changed) {
+                                        writeFileBytes(conf, patched.getBytes("UTF-8"));
                                     }
                                 }
                                 if (writeSeed) {

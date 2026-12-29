@@ -1194,6 +1194,10 @@ task prepareTermUBDesktopAssets {
             'termub-fake-systemd.py'   : 'usr/local/bin/termub-fake-systemd.py',
             'termub-cursor-shim.so'    : 'usr/local/bin/termub-cursor-shim.so',
             'termub-udev-input-shim.so': 'usr/local/lib/termub-udev-input-shim.so',
+            // Text-input focus helper at the path QtMir authorizes for input methods.
+            'termub-input-state'       : 'usr/bin/maliit6-server',
+            // Bidirectional Wayland/Android text clipboard helper.
+            'termub-clipboard'         : 'usr/local/bin/termub-clipboard',
             'OrientedShell.qml'        : 'usr/share/lomiri/OrientedShell.qml',
             'Launcher.qml'             : 'usr/share/lomiri/Launcher/Launcher.qml',
             'Stage.qml'                : 'usr/share/lomiri/Stage/Stage.qml',
@@ -1218,6 +1222,22 @@ task prepareTermUBDesktopAssets {
                 java.nio.file.StandardCopyOption.REPLACE_EXISTING)
             stagedOverlayFiles << dest
             logger.quiet('  [desktop] overlay ' + srcName + ' -> ' + dest.absolutePath)
+        }
+
+        // Official Ubuntu Touch file manager packages, installed offline by the
+        // session script when an existing rootfs does not have the app yet. Fresh
+        // rootfs images already carry lomiri-filemanager-app from provisioning.
+        def fmDebsDir = new File(rootDir, 'termub-assets/prebuilt/filemanager/debs')
+        if (fmDebsDir.isDirectory()) {
+            fmDebsDir.listFiles()?.findAll { it.isFile() && it.name.endsWith('.deb') }
+                ?.sort { it.name }?.each { File deb ->
+                    def dest = new File(guestDir, 'usr/share/termub/filemanager/' + deb.name)
+                    dest.parentFile.mkdirs()
+                    java.nio.file.Files.copy(deb.toPath(), dest.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    stagedOverlayFiles << dest
+                    logger.quiet('  [desktop] filemanager package ' + deb.name)
+                }
         }
 
         // The version is content-addressed on top of TERMUB_VERSION: the installer compares it

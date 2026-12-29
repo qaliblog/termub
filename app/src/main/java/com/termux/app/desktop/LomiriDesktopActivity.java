@@ -1,5 +1,7 @@
 package com.termux.app.desktop;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -7,6 +9,7 @@ import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.os.Bundle;
+import android.os.FileObserver;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -19,8 +22,11 @@ import android.view.Display;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
+
+import androidx.core.view.WindowInsetsCompat;
 import android.widget.FrameLayout;
 import com.termux.shared.termux.shell.command.runner.terminal.TermuxSession;
 
@@ -90,8 +96,11 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
      * across rotation.
      */
     private static final int DESKTOP_MAX_EDGE = 1200;
-    /** Desktop grid unit (GRID_UNIT_PX) that matches DESKTOP_MAX_EDGE: 1200/150 = 8. */
-    private static final float DESKTOP_MAX_EDGE_PER_GU = 150f;
+    /**
+     * Desktop grid unit (GRID_UNIT_PX) that matches the readability profile:
+     * 1200/120 = 10 (was 8 at 150), so the same 1200 px desktop renders 25% larger UI.
+     */
+    private static final float DESKTOP_MAX_EDGE_PER_GU = 120f;
 
     /**
      * Ask the guest's outer Mir server to resize its virtual output in place, and watch for
@@ -195,7 +204,22 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     private LomiriDesktopDisplay mDisplay;
     private LomiriDesktopView mDesktopSurface;
     private ExtraKeysView mExtraKeysView;
+    private View mKeyboardContainer;
     private boolean mSoftKeyboardVisible;
+
+    /** Shared clipboard bridge with the guest (event-driven AF_UNIX socket). */
+    private DesktopClipboardBridge mClipboardBridge;
+    private ClipboardManager mClipboardManager;
+    private boolean mClipboardResumed;
+    private boolean mClipboardListenerRegistered;
+    private String mLastAndroidClipboardText;
+    private boolean mHasLastAndroidClipboardText;
+    private String mPendingDesktopClipboardText;
+    private boolean mHasPendingDesktopClipboardText;
+    private final ClipboardManager.OnPrimaryClipChangedListener mClipboardListener = () -> {
+        if (!mClipboardResumed) return;
+        syncAndroidClipboardToDesktop(true);
+    };
     /** True while the device is in landscape; selects the one-row landscape mini-keyboard. */
     private boolean mLandscape;
     private TermuxAppSharedProperties mProperties;
@@ -353,10 +377,17 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
         mDesktopSurface = findViewById(R.id.lomiri_desktop_surface);
         mDesktopSurface.setDisplay(mDisplay);
-        // Tapping inside a desktop application window (the guest terminal, a settings field,
-        // ...) asks for the Android soft keyboard; taps on the launcher strip or the panel are
-        // filtered out by the view so unrelated desktop taps do not pop the keyboard.
-        mDesktopSurface.setSoftKeyboardRequester((gx, gy) -> showSoftKeyboard());
+        // The guest publishes whether the focused application has an active text input
+        // (terminal, text field). Show the Android soft keyboard only then; hiding it when
+        // focus moves to the wallpaper, launcher, an icon or a non-text control keeps it from
+        // staying open over unrelated desktop applications.
+        mDesktopSurface.setSoftKeyboardRequester(textInputActive -> {
+            if (textInputActive) {
+                showSoftKeyboard();
+            } else {
+                hideSoftKeyboard();
+            }
+        });
         mDesktopSurface.requestFocus();
 
         // The guest renders at exactly the size of this view, and a rotation changes it. The
@@ -380,6 +411,34 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             == Configuration.ORIENTATION_LANDSCAPE;
         setUpMiniKeyboard();
 
+        // The minikeyboard is only shown while Android's IME is visible; when the keyboard
+        // closes it takes no permanent space from the desktop. adjustResize moves the root
+        // (desktop surface + minikeyboard) above the IME and shrinks the desktop viewport,
+        // and the View's insets report the IME as it opens, closes or changes height.
+        View root = findViewById(R.id.activity_termux_root_view);
+        if (root != null) {
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                boolean imeVisible = WindowInsetsCompat.toWindowInsetsCompat(insets)
+                    .isVisible(WindowInsetsCompat.Type.ime());
+                setMiniKeyboardImeVisible(imeVisible);
+                return v.onApplyWindowInsets(insets);
+            });
+        }
+
+        // Shared clipboard: the guest helper connects to this bridge's abstract socket and
+        // exchanges framed UTF-8 text. Android's clipboard is read only in the foreground.
+        mClipboardManager = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        mClipboardBridge = new DesktopClipboardBridge();
+        mClipboardBridge.setListener(text -> {
+            if (mClipboardResumed) {
+                applyDesktopClipboardToAndroid(text);
+            } else {
+                mPendingDesktopClipboardText = text;
+                mHasPendingDesktopClipboardText = true;
+            }
+        });
+        mClipboardBridge.start();
+
         findViewById(R.id.lomiri_desktop_terminal_button).setOnClickListener(v -> openTerminal());
 
         Intent serviceIntent = new Intent(this, TermuxService.class);
@@ -401,6 +460,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
      */
     private void setUpMiniKeyboard() {
         FrameLayout container = findViewById(R.id.lomiri_desktop_keyboard_container);
+        mKeyboardContainer = container;
         mExtraKeysView = findViewById(R.id.terminal_toolbar_extra_keys);
         if (mExtraKeysView == null || container == null) return;
 
@@ -442,7 +502,69 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         ViewGroup.LayoutParams params = container.getLayoutParams();
         params.height = Math.round(mDefaultExtraKeysRowHeightPx * extraKeysInfo.getMatrix().length);
         container.setLayoutParams(params);
-        container.setVisibility(View.VISIBLE);
+        container.setVisibility(mSoftKeyboardVisible ? View.VISIBLE : View.GONE);
+    }
+
+    /** Show the reused Termux minikeyboard only while the Android IME is on screen. */
+    private void setMiniKeyboardImeVisible(boolean visible) {
+        mSoftKeyboardVisible = visible;
+        if (mKeyboardContainer == null || mKeyboardContainer.getVisibility()
+                == (visible ? View.VISIBLE : View.GONE)) {
+            return;
+        }
+        mKeyboardContainer.setVisibility(visible ? View.VISIBLE : View.GONE);
+        Log.i(LOG_TAG, "Android IME " + (visible ? "visible: minikeyboard shown"
+            : "hidden: minikeyboard hidden"));
+    }
+
+    /** Read Android's current clipboard as text, or null when there is no clip at all. */
+    @Nullable
+    private String readAndroidClipboardText() {
+        if (mClipboardManager == null || !mClipboardManager.hasPrimaryClip()) return null;
+        ClipData clip = mClipboardManager.getPrimaryClip();
+        if (clip == null) return null;
+        if (clip.getItemCount() == 0) return "";
+        ClipData.Item item = clip.getItemAt(0);
+        CharSequence text = item.getText();
+        if (text == null) text = item.coerceToText(this);
+        return text == null ? "" : text.toString();
+    }
+
+    /** Push an Android clipboard change to the desktop, suppressing unchanged values. */
+    private void syncAndroidClipboardToDesktop(boolean fromClipboardChange) {
+        if (mClipboardBridge == null || !mClipboardResumed) return;
+        String text = readAndroidClipboardText();
+        if (text == null) {
+            // A cleared clipboard only matters when it was a change event; an app that
+            // has never copied anything yet must not erase the desktop selection on resume.
+            if (!fromClipboardChange) return;
+            text = "";
+        }
+        if (mHasLastAndroidClipboardText && text.equals(mLastAndroidClipboardText)) return;
+        mLastAndroidClipboardText = text;
+        mHasLastAndroidClipboardText = true;
+        mClipboardBridge.sendText(text);
+    }
+
+    /** Apply text copied in the desktop to Android's clipboard without echoing it back. */
+    private void applyDesktopClipboardToAndroid(String text) {
+        if (mClipboardManager == null) return;
+        String safe = text == null ? "" : text;
+        String current = readAndroidClipboardText();
+        if (current != null && current.equals(safe)) {
+            mLastAndroidClipboardText = safe;
+            mHasLastAndroidClipboardText = true;
+            return;
+        }
+        mLastAndroidClipboardText = safe;
+        mHasLastAndroidClipboardText = true;
+        try {
+            mClipboardManager.setPrimaryClip(ClipData.newPlainText("TermUB", safe));
+            Log.i(LOG_TAG, "Desktop clipboard applied to Android ("
+                + safe.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + " bytes)");
+        } catch (Exception e) {
+            Log.w(LOG_TAG, "Could not update Android clipboard", e);
+        }
     }
 
     /** Show the Android soft keyboard and keep the desktop view focused so IME text reaches it. */
@@ -455,6 +577,81 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0);
         }
         mSoftKeyboardVisible = true;
+    }
+
+    /** Hide the Android soft keyboard when desktop focus moves away from a text input. */
+    private void hideSoftKeyboard() {
+        if (mDesktopSurface == null || !mSoftKeyboardVisible) return;
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.hideSoftInputFromWindow(mDesktopSurface.getWindowToken(), 0);
+        }
+        mSoftKeyboardVisible = false;
+    }
+
+    /**
+     * Watch the guest's text-input focus state so the keyboard closes whenever the focused
+     * desktop app deactivates its text input (closing a terminal, switching to a non-text app,
+     * focusing a non-text control). Activation itself is driven by taps (see
+     * {@link LomiriDesktopView}), so merely opening an app from its icon never pops the keyboard.
+     */
+    @Nullable
+    private FileObserver mTextInputObserver;
+
+    private void startTextInputObserver() {
+        if (mTextInputObserver != null) return;
+        File runtimeDir = LomiriDesktopDisplay.runtimeDir(getFilesDir());
+        if (!runtimeDir.isDirectory()) return;
+        mTextInputObserver = new FileObserver(runtimeDir.getAbsolutePath(),
+            FileObserver.CREATE | FileObserver.MODIFY
+                | FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO) {
+            @Override
+            public void onEvent(int event, @Nullable String path) {
+                if (path != null && !"text-input".equals(path)) return;
+                runOnUiThread(() -> {
+                    if (mDisplay != null && !mDisplay.isTextInputActive()) hideSoftKeyboard();
+                });
+            }
+        };
+        mTextInputObserver.startWatching();
+    }
+
+    private void stopTextInputObserver() {
+        if (mTextInputObserver != null) {
+            mTextInputObserver.stopWatching();
+            mTextInputObserver = null;
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        startTextInputObserver();
+        // Android's clipboard is only readable while the app is foreground (Android 10+).
+        // Sync on resume and listen for changes only while resumed; no background polling.
+        mClipboardResumed = true;
+        if (mClipboardManager != null && !mClipboardListenerRegistered) {
+            mClipboardManager.addPrimaryClipChangedListener(mClipboardListener);
+            mClipboardListenerRegistered = true;
+        }
+        if (mHasPendingDesktopClipboardText) {
+            String pending = mPendingDesktopClipboardText;
+            mHasPendingDesktopClipboardText = false;
+            mPendingDesktopClipboardText = null;
+            applyDesktopClipboardToAndroid(pending);
+        }
+        syncAndroidClipboardToDesktop(false);
+    }
+
+    @Override
+    protected void onPause() {
+        stopTextInputObserver();
+        mClipboardResumed = false;
+        if (mClipboardManager != null && mClipboardListenerRegistered) {
+            mClipboardManager.removePrimaryClipChangedListener(mClipboardListener);
+            mClipboardListenerRegistered = false;
+        }
+        super.onPause();
     }
 
     /**
@@ -607,6 +804,14 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             } else {
                 restartSession(roundUpTo(geo[0], 2), roundUpTo(geo[1], 2));
             }
+            scheduleSessionWatchdog();
+            return;
+        }
+
+        // A live rotation is already in flight: checkFastRotation owns its timeout and will
+        // restart the session if the compositor does not honour it. The watchdog must not
+        // preempt it in the few milliseconds before the new frame header is published.
+        if (mFastRotationPending) {
             scheduleSessionWatchdog();
             return;
         }
@@ -1179,6 +1384,15 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
     @Override
     protected void onDestroy() {
+        stopTextInputObserver();
+        if (mClipboardManager != null && mClipboardListenerRegistered) {
+            mClipboardManager.removePrimaryClipChangedListener(mClipboardListener);
+            mClipboardListenerRegistered = false;
+        }
+        if (mClipboardBridge != null) {
+            mClipboardBridge.close();
+            mClipboardBridge = null;
+        }
         // No pending geometry check or watchdog may run against a display that is being closed.
         mSurfaceHandler.removeCallbacksAndMessages(null);
         super.onDestroy();

@@ -311,7 +311,7 @@ wait_for_system_bus() {
 # on the host), so they survive desktop restarts, rotations and rootfs reinstalls.
 # They are applied only when the marker for this script version is missing, which
 # makes every later session pay a single `test -f`.
-TUNE_MARKER="${HOME}/.termub-desktop-tuned-8"
+TUNE_MARKER="${HOME}/.termub-desktop-tuned-10"
 apply_desktop_effects_off() {
   command -v gsettings >/dev/null 2>&1 || return 0
   # lowgfx            - Lomiri's own low-graphics mode: no fancy window effects (the
@@ -331,9 +331,9 @@ apply_desktop_effects_off() {
   # session bus may not activate dconf, so run the writes in a throwaway dbus session
   # when dbus-run-session is available. (This is what makes the values persist.)
   # Pin only real installed desktop apps so the Lomiri launcher shows working icons.
-  LAUNCHER_ITEMS="['application:///lomiri-terminal-app.desktop', 'application:///lomiri-system-settings.desktop']"
+  LAUNCHER_ITEMS="['application:///lomiri-terminal-app.desktop', 'application:///lomiri-filemanager-app.desktop', 'application:///lomiri-system-settings.desktop']"
   if command -v dbus-run-session >/dev/null 2>&1; then
-    dbus-run-session -- bash -c "gsettings set com.lomiri.Shell lowgfx true || true; gsettings set com.lomiri.Shell enable-blur false || true; gsettings set com.lomiri.Shell minimize-fast-duration 0 || true; gsettings set com.lomiri.Shell minimize-slow-duration 0 || true; gsettings set com.lomiri.Shell minimize-speed-threshold 1000 || true; gsettings set org.gnome.desktop.interface enable-animations false || true; gsettings set org.gnome.desktop.interface gtk-enable-animations false || true; gsettings set org.gnome.desktop.interface enable-hot-corners false || true; gsettings set org.gnome.desktop.wm.preferences animate-minimize false || true; gsettings set org.gnome.desktop.wm.preferences animate-shade false || true; gsettings set com.lomiri.Shell usage-mode Windowed || true; gsettings set com.lomiri.Shell autohide-launcher false || true; gsettings set com.lomiri.Shell form-factor Desktop || true; gsettings set com.lomiri.Shell launcher-position Left || true; gsettings set com.lomiri.Shell.Launcher items \"${LAUNCHER_ITEMS}\" || true" >/dev/null 2>&1 || true
+    dbus-run-session -- bash -c "gsettings set com.lomiri.Shell lowgfx true || true; gsettings set com.lomiri.Shell enable-blur false || true; gsettings set com.lomiri.Shell minimize-fast-duration 0 || true; gsettings set com.lomiri.Shell minimize-slow-duration 0 || true; gsettings set com.lomiri.Shell minimize-speed-threshold 1000 || true; gsettings set org.gnome.desktop.interface enable-animations false || true; gsettings set org.gnome.desktop.interface gtk-enable-animations false || true; gsettings set org.gnome.desktop.interface enable-hot-corners false || true; gsettings set org.gnome.desktop.interface font-name 'Adwaita Sans 14' || true; gsettings set org.gnome.desktop.interface document-font-name 'Adwaita Sans 14' || true; gsettings set org.gnome.desktop.interface monospace-font-name 'Adwaita Mono 14' || true; gsettings set org.gnome.desktop.wm.preferences animate-minimize false || true; gsettings set org.gnome.desktop.wm.preferences animate-shade false || true; gsettings set com.lomiri.Shell usage-mode Windowed || true; gsettings set com.lomiri.Shell autohide-launcher false || true; gsettings set com.lomiri.Shell form-factor Desktop || true; gsettings set com.lomiri.Shell launcher-position Left || true; gsettings set com.lomiri.Shell.Launcher items \"${LAUNCHER_ITEMS}\" || true" >/dev/null 2>&1 || true
     return 0
   fi
   set_gsettings com.lomiri.Shell lowgfx true
@@ -344,6 +344,9 @@ apply_desktop_effects_off() {
   set_gsettings org.gnome.desktop.interface enable-animations false
   set_gsettings org.gnome.desktop.interface gtk-enable-animations false
   set_gsettings org.gnome.desktop.interface enable-hot-corners false
+  set_gsettings org.gnome.desktop.interface font-name 'Adwaita Sans 14'
+  set_gsettings org.gnome.desktop.interface document-font-name 'Adwaita Sans 14'
+  set_gsettings org.gnome.desktop.interface monospace-font-name 'Adwaita Mono 14'
   set_gsettings org.gnome.desktop.wm.preferences animate-minimize false
   set_gsettings org.gnome.desktop.wm.preferences animate-shade false
   set_gsettings com.lomiri.Shell usage-mode Windowed
@@ -359,7 +362,7 @@ apply_desktop_effects_off() {
 }
 if [ ! -f "${TUNE_MARKER}" ]; then
   apply_desktop_effects_off
-  log "Desktop effects disabled (lowgfx, no blur, no animations)"
+  log "Desktop effects disabled (lowgfx, no blur, no animations) and larger fonts applied"
   touch "${TUNE_MARKER}" 2>/dev/null || true
 fi
 # The keys above are cheap to re-assert (a handful of gsettings reads), and a dconf
@@ -386,17 +389,22 @@ fi
 # background so a start never waits for it at all.
 APT_TUNE_MARKER="${HOME}/.termub-desktop-apt-pinned-2"
 STACK_PKG_RE='^(lomiri|qtmir|mir-|miral|liblomiri|libmir|libqt5mir|qml-module-lomiri|lomiri-ui-toolkit|ayatana|ubuntu-app-launch)'
+# apt's preferences parser does not accept comment lines, so a preferences file
+# with leading // lines is invalid and makes every apt operation fail. Repair a
+# file written by an older version of this script before it can get in the way.
+if [ -f /etc/apt/preferences.d/termub-desktop-hold ] &&
+   grep -q '^//' /etc/apt/preferences.d/termub-desktop-hold 2>/dev/null; then
+  sed -i '/^\/\//d' /etc/apt/preferences.d/termub-desktop-hold 2>/dev/null || true
+fi
 if [ ! -f "${APT_TUNE_MARKER}" ] && command -v dpkg-query >/dev/null 2>&1; then
   (
     _sel="$(dpkg-query -W -f='${Package} ${Version}\n' 2>/dev/null \
       | awk -v re="${STACK_PKG_RE}" '$1 ~ re' || true)"
     if [ -n "${_sel}" ]; then
       mkdir -p /etc/apt/preferences.d 2>/dev/null || true
-      {
-        echo "// Generated by TermUB: the bundled Lomiri/Mir stack must not be replaced by apt."
-        echo "// The desktop session is built against these exact versions."
-        printf '%s\n' "${_sel}" | awk '{ printf "Package: %s\nPin: version %s\nPin-Priority: 1001\n\n", $1, $2 }'
-      } > /etc/apt/preferences.d/termub-desktop-hold 2>/dev/null || true
+      printf '%s\n' "${_sel}" \
+        | awk '{ printf "Package: %s\nPin: version %s\nPin-Priority: 1001\n\n", $1, $2 }' \
+        > /etc/apt/preferences.d/termub-desktop-hold 2>/dev/null || true
       # dpkg's hold state (shown as "hold ok installed" in its status database).
       printf '%s\n' "${_sel}" | awk '{ print $1 " hold" }' \
         | dpkg --set-selections >/dev/null 2>&1 || true
@@ -491,9 +499,9 @@ printf '%s %s\n' "${WIDTH}" "${HEIGHT}" >"${GEOMETRY_STATE}" 2>/dev/null || true
 # zombies, which forced this loop to its full cap (21 pgrep scans of /proc under
 # proot ≈ 2.2s of every rotation) even though a zombie holds no socket and no CPU.
 # The [x] brackets keep awk from pattern-matching its own command line.
-if pkill -f 'termub-mir-bridge|lomiri|mir_demo_server|termub-fake-systemd' 2>/dev/null; then
+if pkill -f 'termub-mir-bridge|lomiri|mir_demo_server|termub-fake-systemd|maliit6-server|termub-input-state|termub-clipboard' 2>/dev/null; then
   for _ in $(seq 1 20); do
-    ps -eo stat=,args= 2>/dev/null | awk '$1 !~ /^Z/ && ($0 ~ /[t]ermub-mir-bridge/ || $0 ~ /[m]ir_demo_server/ || $0 ~ /[l]omiri/) { n++ } END { exit (n > 0 ? 0 : 1) }' || break
+    ps -eo stat=,args= 2>/dev/null | awk '$1 !~ /^Z/ && ($0 ~ /[t]ermub-mir-bridge/ || $0 ~ /[m]ir_demo_server/ || $0 ~ /[l]omiri/ || $0 ~ /[m]aliit6-server/ || $0 ~ /[t]ermub-clipboard/) { n++ } END { exit (n > 0 ? 0 : 1) }' || break
     sleep 0.02
   done
 fi
@@ -520,12 +528,34 @@ cleanup() {
   log "Shutting down desktop..."
   [ -n "${APP_PID:-}" ] && kill "${APP_PID}" 2>/dev/null || true
   for _pid in ${INDICATOR_PIDS:-}; do kill "${_pid}" 2>/dev/null || true; done
+  [ -n "${INPUT_STATE_PID:-}" ] && kill "${INPUT_STATE_PID}" 2>/dev/null || true
+  [ -n "${CLIPBOARD_PID:-}" ] && kill "${CLIPBOARD_PID}" 2>/dev/null || true
+  rm -f "$(dirname "${FB_PATH}")/text-input" 2>/dev/null || true
   [ -n "${BRIDGE_PID:-}" ] && kill "${BRIDGE_PID}" 2>/dev/null || true
   [ -n "${LOMIRI_PID:-}" ] && kill "${LOMIRI_PID}" 2>/dev/null || true
   [ -n "${MIR_PID:-}" ] && kill "${MIR_PID}" 2>/dev/null || true
   [ -n "${FAKE_SYSTEMD_PID:-}" ] && kill "${FAKE_SYSTEMD_PID}" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
+
+# ---- File Manager (official Ubuntu Touch filemanager-app) --------------------
+# Fresh desktop rootfs images already contain lomiri-filemanager-app from
+# provisioning. For an existing installation that is upgraded in place, the APK
+# overlay ships the official package and the dependencies missing from the old
+# rootfs; install them once, offline, before Lomiri starts so the launcher reads
+# the application metadata and icon on this very start.
+if [ ! -x /usr/bin/lomiri-filemanager-app ] && [ -d /usr/share/termub/filemanager ]; then
+  write_stage "Installing File Manager..."
+  log "Installing Ubuntu Touch File Manager from bundled packages..."
+  if DEBIAN_FRONTEND=noninteractive dpkg -i /usr/share/termub/filemanager/*.deb \
+       >>"${XDG_RUNTIME_DIR}/filemanager-install.log" 2>&1; then
+    log "File Manager installed ($(dpkg-query -W -f='${Version}' lomiri-filemanager-app 2>/dev/null || echo unknown))"
+  else
+    log "WARNING: File Manager installation failed; see ${XDG_RUNTIME_DIR}/filemanager-install.log"
+  fi
+else
+  log "File Manager ready: $(command -v lomiri-filemanager-app 2>/dev/null || echo missing)"
+fi
 
 # ---- 1. Outer Mir server (virtual output, modular EGL rendering) ------------
 #
@@ -717,16 +747,15 @@ start_fake_systemd() {
 LOMIRI_SOCKET=""
 start_lomiri_shell() {
   LOMIRI_SOCKET=""
-  # The grid unit scales Lomiri's whole UI: at GRID_UNIT_PX=8 the shell draws the same
-  # physical element size as before at a 600 px output (4) or a 1200 px output (8), i.e.
-  # doubling the output resolution with the grid unit doubles sharpness and leaves text and
-  # touch targets the same physical size on the phone. Derive it from the output's long edge
-  # (max(width,height)/150), so live resize between portrait and landscape keeps the DPI
+  # The grid unit scales Lomiri's whole UI (UCFontUtils maps text to GRID_UNIT_PX):
+  # 1200/120 = 10 gives 25% larger interface text and controls than the previous 8 while
+  # keeping the 1200 px desktop output unchanged. Derive it from the output's long edge
+  # (max(width,height)/120), so live resize between portrait and landscape keeps the DPI
   # consistent, and never go below 4. The modified OrientedShell.qml uses a 20gu minimum
-  # for Windowed mode, so 8 stays above the threshold in both orientations.
+  # for Windowed mode, so 10 stays above the threshold in both orientations.
   local _grid_long="${WIDTH:-1200}" _grid_unit
   [ "${HEIGHT:-0}" -gt "${_grid_long}" ] 2>/dev/null && _grid_long="${HEIGHT}"
-  _grid_unit=$(( (${_grid_long} + 75) / 150 ))
+  _grid_unit=$(( (${_grid_long} + 60) / 120 ))
   [ "${_grid_unit}" -lt 4 ] && _grid_unit=4
   LOMIRI_ENV=(
     "LOMIRI_APP_LAUNCH_SYSTEMD_CGROUP_ROOT=${CGROUP_ROOT}"
@@ -842,6 +871,54 @@ if [ -n "${LOMIRI_BIN}" ]; then
   fi
 else
   log "WARNING: no Lomiri shell binary found; Mir is running but no desktop shell is attached."
+fi
+
+# ---- Text-input focus helper -------------------------------------------------
+# Publishes whether the focused desktop application has an active text field
+# into /run/termub/text-input so the Android host opens its soft keyboard only
+# for real text inputs (terminal, text fields) and never for the wallpaper, the
+# launcher, icons or non-text controls. It binds Mir's input-method protocol on
+# Lomiri's own Wayland socket; the Android IME still injects keys through the
+# existing bridge virtual keyboard.
+INPUT_STATE_PID=""
+INPUT_STATE_BIN="/usr/bin/maliit6-server"
+TEXT_INPUT_STATE="$(dirname "${FB_PATH}")/text-input"
+rm -f "${TEXT_INPUT_STATE}" 2>/dev/null || true
+if [ -x "${INPUT_STATE_BIN}" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  TERMUB_TEXT_INPUT_STATE="${TEXT_INPUT_STATE}" \
+    "${INPUT_STATE_BIN}" >>"${XDG_RUNTIME_DIR}/input-state.log" 2>&1 &
+  INPUT_STATE_PID=$!
+  sleep 0.05
+  if kill -0 "${INPUT_STATE_PID}" 2>/dev/null; then
+    log "Text-input focus helper is running (pid ${INPUT_STATE_PID})"
+  else
+    log "WARNING: text-input focus helper exited; see ${XDG_RUNTIME_DIR}/input-state.log"
+    INPUT_STATE_PID=""
+  fi
+else
+  log "WARNING: text-input focus helper missing; keyboard opens only from the keyboard toggle"
+fi
+
+# ---- Shared clipboard helper ------------------------------------------------
+# Runs as a Wayland client of Lomiri's own compositor (the socket desktop apps
+# use) and exchanges framed UTF-8 text with the Android host's abstract socket.
+# Event-driven: it only wakes on Wayland selection changes or Android frames.
+CLIPBOARD_PID=""
+CLIPBOARD_BIN="/usr/local/bin/termub-clipboard"
+CLIPBOARD_SOCKET="${TERMUB_CLIPBOARD_SOCKET:-termub-desktop-clipboard}"
+if [ -x "${CLIPBOARD_BIN}" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  TERMUB_CLIPBOARD_SOCKET="${CLIPBOARD_SOCKET}" \
+    "${CLIPBOARD_BIN}" >>"${XDG_RUNTIME_DIR}/clipboard.log" 2>&1 &
+  CLIPBOARD_PID=$!
+  sleep 0.05
+  if kill -0 "${CLIPBOARD_PID}" 2>/dev/null; then
+    log "Shared clipboard helper is running (pid ${CLIPBOARD_PID})"
+  else
+    log "WARNING: clipboard helper exited; see ${XDG_RUNTIME_DIR}/clipboard.log"
+    CLIPBOARD_PID=""
+  fi
+else
+  log "WARNING: clipboard helper missing; Android and desktop clipboards are separate"
 fi
 
 # ---- 4. Session state ------------------------------------------------------

@@ -30,6 +30,7 @@ import "Spread"
 import "Spread/MathUtils.js" as MathUtils
 import ProcessControl 0.1
 import WindowManager 1.0
+import Qt.labs.settings 1.0
 
 FocusScope {
     id: root
@@ -106,6 +107,65 @@ FocusScope {
     GSettings {
         id: settings
         schema.id: "com.lomiri.Shell"
+    }
+
+    // TermUB: publish the focused application's client-area rectangle so the
+    // Android host can tell a tap on the active application window (where an
+    // active text input may legitimately open the keyboard) from a tap on the
+    // wallpaper, launcher, panel or an icon. TermUB's text-input helper already
+    // publishes whether the focused app has an active text field; Android opens
+    // the soft keyboard only when both are true.
+    Settings {
+        id: termubFocusState
+        fileName: "/run/termub/focus.ini"
+        category: "focus"
+        property bool valid: false
+        property real appX: 0
+        property real appY: 0
+        property real appWidth: 0
+        property real appHeight: 0
+    }
+
+    Binding {
+        target: termubFocusState
+        property: "valid"
+        value: !!(priv.focusedAppDelegate && priv.focusedAppDelegate.window
+                  && priv.focusedAppDelegate.window.focused
+                  && !priv.focusedAppDelegate.visuallyMinimized
+                  && root.state !== "spread")
+        restoreMode: Binding.RestoreBinding
+    }
+
+    Binding {
+        target: termubFocusState
+        property: "appX"
+        value: (priv.focusedAppDelegate && priv.focusedAppDelegate.clientAreaItem)
+            ? Math.round(priv.focusedAppDelegate.x + priv.focusedAppDelegate.clientAreaItem.x) : 0
+        restoreMode: Binding.RestoreBinding
+    }
+
+    Binding {
+        target: termubFocusState
+        property: "appY"
+        value: (priv.focusedAppDelegate && priv.focusedAppDelegate.clientAreaItem)
+            ? Math.round(priv.focusedAppDelegate.y + priv.focusedAppDelegate.clientAreaItem.y) : 0
+        restoreMode: Binding.RestoreBinding
+    }
+
+    Binding {
+        target: termubFocusState
+        property: "appWidth"
+        value: (priv.focusedAppDelegate && priv.focusedAppDelegate.clientAreaItem)
+            ? Math.round(priv.focusedAppDelegate.clientAreaItem.width) : 0
+        restoreMode: Binding.RestoreBinding
+    }
+
+    Binding {
+        target: termubFocusState
+        property: "appHeight"
+        value: (priv.focusedAppDelegate && priv.focusedAppDelegate.clientAreaItem)
+            ? Math.round(priv.focusedAppDelegate.clientAreaItem.height) : 0
+        restoreMode: Binding.RestoreBinding
     }
 
     property int launcherLeftMargin : 0

@@ -94,6 +94,7 @@ log "Entering Ubuntu 26.04 LTS and starting the Lomiri desktop session..."
   -b "${TERMUB_HOME}:/root" \
   -b "${TERMUB_HOME}/storage:/mnt/storage" \
   -b "/storage/emulated/0:/sdcard" \
+  -b "/storage/emulated/0:/storage/emulated/0" \
   -b "${TERMUB_PREFIX}/tmp:/tmp" \
   -b "${TERMUB_PREFIX}/tmp/shm:/dev/shm" \
   -b "${TERMUB_DESKTOP_DIR}:/run/termub" \
