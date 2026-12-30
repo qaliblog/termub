@@ -58,9 +58,9 @@ jobs:
           path: |
             build/termub-assets
             app/src/main/assets/termub-runtime
-          key: termub-assets-${{ runner.os }}-${{ hashFiles('termub-assets/manifest.json') }}
+          key: termub-assets-v2-${{ runner.os }}-${{ hashFiles('termub-assets/manifest.json', 'termub-assets/build.gradle') }}
           restore-keys: |
-            termub-assets-${{ runner.os }}-
+            termub-assets-v2-${{ runner.os }}-
 
       - name: Setup QEMU for ARM64 emulation
         shell: bash {0}

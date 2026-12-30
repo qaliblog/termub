@@ -95,12 +95,22 @@ android {
             keyPassword 'xrj45yWGLbsO7W0v'
         }
         release {
-            // Use the same testkey for CI release builds.
-            // For production, replace with a real keystore via env vars or secrets.
-            storeFile file('testkey_untrusted.jks')
-            keyAlias 'alias'
-            storePassword 'xrj45yWGLbsO7W0v'
-            keyPassword 'xrj45yWGLbsO7W0v'
+            // Release signing supports a dedicated keystore supplied via environment
+            // variables (e.g. GitHub Actions secrets / local release signing). When
+            // none is provided the committed test key remains the fallback so CI
+            // builds without configured secrets are still signed and installable.
+            def releaseStoreFile = System.getenv("TERMUB_RELEASE_STORE_FILE") ?: project.findProperty("termubReleaseStoreFile")
+            if (releaseStoreFile) {
+                storeFile file(releaseStoreFile)
+                keyAlias System.getenv("TERMUB_RELEASE_KEY_ALIAS") ?: project.findProperty("termubReleaseKeyAlias") ?: 'alias'
+                storePassword System.getenv("TERMUB_RELEASE_STORE_PASSWORD") ?: project.findProperty("termubReleaseStorePassword")
+                keyPassword System.getenv("TERMUB_RELEASE_KEY_PASSWORD") ?: project.findProperty("termubReleaseKeyPassword")
+            } else {
+                storeFile file('testkey_untrusted.jks')
+                keyAlias 'alias'
+                storePassword 'xrj45yWGLbsO7W0v'
+                keyPassword 'xrj45yWGLbsO7W0v'
+            }
         }
     }
 
@@ -163,6 +173,14 @@ android {
         jniLibs {
             useLegacyPackaging true
         }
+    }
+
+    androidResources {
+        // AGP's default asset ignore pattern drops dot-directories, which would
+        // omit the bundled terminal.ubports.conf seed (guest/root/.config/...)
+        // that TermuxInstaller extracts on a fresh desktop install. Keep the
+        // normal VCS/editor excludes but allow .config.
+        ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~'
     }
 
     applicationVariants.all { variant ->

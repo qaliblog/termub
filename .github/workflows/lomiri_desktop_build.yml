@@ -20,11 +20,16 @@ name: Build (Lomiri Desktop)
 #     screen) and touch gestures feed input back to Mir through the Wayland
 #     virtual keyboard/pointer protocols.
 
+permissions:
+  contents: write
+
 on:
   workflow_dispatch:
   push:
     branches:
       - 'lomiri-desktop/**'
+    tags:
+      - 'v*'
   pull_request:
     branches:
       - master
@@ -53,6 +58,26 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Prepare release signing key
+        shell: bash {0}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.TERMUB_RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.TERMUB_RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.TERMUB_RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.TERMUB_RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -n "${KEYSTORE_BASE64}" ]; then
+            mkdir -p .signing
+            printf '%s' "${KEYSTORE_BASE64}" | base64 -d > .signing/termub-release.jks
+            echo "TERMUB_RELEASE_STORE_FILE=$PWD/.signing/termub-release.jks" >> "$GITHUB_ENV"
+            echo "TERMUB_RELEASE_STORE_PASSWORD=${STORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "TERMUB_RELEASE_KEY_ALIAS=${KEY_ALIAS:-alias}" >> "$GITHUB_ENV"
+            echo "TERMUB_RELEASE_KEY_PASSWORD=${KEY_PASSWORD:-${STORE_PASSWORD}}" >> "$GITHUB_ENV"
+            echo "Using dedicated release signing keystore from repository secrets."
+          else
+            echo "No TERMUB_RELEASE_KEYSTORE_BASE64 secret configured; using repository signing key fallback."
+          fi
+
       - name: Ensure Android NDK (guest adb client + Box64 layer)
         shell: bash {0}
         run: |
@@ -75,9 +100,9 @@ jobs:
           path: |
             build/termub-assets
             app/src/main/assets/termub-runtime
-          key: termub-lomiri-assets-${{ runner.os }}-${{ hashFiles('termub-assets/manifest.json') }}
+          key: termub-lomiri-assets-v2-${{ runner.os }}-${{ hashFiles('termub-assets/manifest.json', 'termub-assets/build.gradle', 'app/build.gradle', 'termub-assets/prebuilt/desktop-overlay/**', 'termub-assets/config/**') }}
           restore-keys: |
-            termub-lomiri-assets-${{ runner.os }}-
+            termub-lomiri-assets-v2-${{ runner.os }}-
 
       - name: Setup QEMU for ARM64 emulation
         shell: bash {0}
@@ -209,6 +234,36 @@ jobs:
             fi
           done
 
+          # Runtime desktop overlay: verify the exact fixed files are staged into
+          # the APK asset tree from the committed sources.
+          for SPEC in \
+            "guest/usr/share/lomiri/Panel/Panel.qml:5d711580d5d313d2b998a2222a140603" \
+            "guest/usr/lib/aarch64-linux-gnu/qt5/qml/QMLTermWidget/libqmltermwidget.so:59319ab03a5f5ed94007a746a5f95b00" \
+            "guest/usr/local/bin/termub-fake-systemd.py:17b895e0b87d6a5a361c40015b41e563" \
+            "guest/termub-mir-bridge:281db0933054c2110441252565e00e8e" \
+            "guest/termub-desktop-session:b0afdd32380259699ad10246c9bc7732"; do
+            REL="${SPEC%%:*}"
+            EXPECT="${SPEC##*:}"
+            FILE="$DESKTOP_DIR/$REL"
+            if [ -f "$FILE" ]; then
+              ACTUAL=$(md5sum "$FILE" | cut -d' ' -f1)
+              if [ "$ACTUAL" = "$EXPECT" ]; then
+                echo "  desktop/$REL: PASS (md5 $ACTUAL)"
+              else
+                echo "  desktop/$REL: FAIL (md5 $ACTUAL, expected $EXPECT)"
+                ERRORS=$((ERRORS + 1))
+              fi
+            else
+              echo "  desktop/$REL: FAIL (missing)"
+              ERRORS=$((ERRORS + 1))
+            fi
+          done
+          if grep -q '^fontSize=12$' "$DESKTOP_DIR/guest/root/.config/terminal.ubports/terminal.ubports.conf" 2>/dev/null; then
+            echo "  desktop terminal.ubports.conf fontSize=12: PASS"
+          else
+            echo "  desktop terminal.ubports.conf fontSize=12: FAIL"
+            ERRORS=$((ERRORS + 1))
+          fi
           # Lomiri/Mir + the compiled bridge must be inside the rootfs.
           UBUNTU_TAR=$(ls $ASSETS_DIR/ubuntu/ubuntu-2604-arm64.tar.* 2>/dev/null | head -1)
           if [ -n "$UBUNTU_TAR" ]; then
@@ -368,6 +423,35 @@ jobs:
             fi
           done
 
+          # Verify the runtime desktop overlay entries embedded in the APK carry
+          # the exact fixed asset hashes.
+          for SPEC in \
+            "assets/termub-desktop/guest/usr/share/lomiri/Panel/Panel.qml:5d711580d5d313d2b998a2222a140603" \
+            "assets/termub-desktop/guest/usr/lib/aarch64-linux-gnu/qt5/qml/QMLTermWidget/libqmltermwidget.so:59319ab03a5f5ed94007a746a5f95b00" \
+            "assets/termub-desktop/guest/usr/local/bin/termub-fake-systemd.py:17b895e0b87d6a5a361c40015b41e563" \
+            "assets/termub-desktop/guest/termub-mir-bridge:281db0933054c2110441252565e00e8e" \
+            "assets/termub-desktop/guest/termub-desktop-session:b0afdd32380259699ad10246c9bc7732"; do
+            ENTRY="${SPEC%%:*}"
+            EXPECT="${SPEC##*:}"
+            if unzip -Z1 "$APK" | grep -qx "$ENTRY"; then
+              ACTUAL=$(unzip -p "$APK" "$ENTRY" | md5sum | cut -d' ' -f1)
+              if [ "$ACTUAL" = "$EXPECT" ]; then
+                echo "  embedded $ENTRY: PASS (md5 $ACTUAL)"
+              else
+                echo "  embedded $ENTRY: FAIL (md5 $ACTUAL, expected $EXPECT)" >&2
+                ERRORS=$((ERRORS + 1))
+              fi
+            else
+              echo "  embedded $ENTRY: FAIL (missing)" >&2
+              ERRORS=$((ERRORS + 1))
+            fi
+          done
+          if unzip -p "$APK" assets/termub-desktop/guest/root/.config/terminal.ubports/terminal.ubports.conf 2>/dev/null | grep -q '^fontSize=12$'; then
+            echo "  embedded terminal.ubports.conf fontSize=12: PASS"
+          else
+            echo "  embedded terminal.ubports.conf fontSize=12: FAIL" >&2
+            ERRORS=$((ERRORS + 1))
+          fi
           if printf '%s\n' "$ROOTFS_LIST" | grep -qE '(^|/)usr/bin/(lomiri|lomiri-system-compositor|mir_demo_server|miral-shell)$'; then
             echo "  embedded Lomiri/Mir binaries: PASS"
           else
@@ -392,3 +476,49 @@ jobs:
             ${{ env.APK_DIR_PATH }}/*sha256sums
             ${{ env.APK_DIR_PATH }}/output-metadata.json
           if-no-files-found: error
+
+      - name: Verify APK signature
+        shell: bash {0}
+        run: |
+          set -e
+          APK=$(ls "$APK_DIR_PATH"/*_universal.apk 2>/dev/null | head -1)
+          if [ -z "$APK" ]; then APK=$(ls "$APK_DIR_PATH"/*.apk | head -1); fi
+          echo "  APK: $APK"
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose --print-certs "$APK"
+          else
+            echo "apksigner not found; signature verification skipped" >&2
+            exit 1
+          fi
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash {0}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="${GITHUB_REF_NAME}"
+          APK=$(ls "$APK_DIR_PATH"/*_universal.apk 2>/dev/null | head -1)
+          if [ -z "$APK" ]; then APK=$(ls "$APK_DIR_PATH"/*.apk | head -1); fi
+          if [ -z "$APK" ]; then
+            echo "ERROR: no universal APK found to publish" >&2
+            exit 1
+          fi
+          mkdir -p release-assets
+          RELEASE_APK="release-assets/termub-${TAG}-lomiri-desktop-universal.apk"
+          cp "$APK" "$RELEASE_APK"
+          (cd release-assets && sha256sum "termub-${TAG}-lomiri-desktop-universal.apk" > "termub-${TAG}-sha256sums")
+          {
+            echo "TermUB ${TAG} universal release APK (Lomiri desktop, ARM64) built from commit ${GITHUB_SHA}."
+            echo
+            echo "Includes landscape pointer mapping, Terminal font/reflow, panel maximize/restore controls, launch speed fixes, and desktop overlay fixes."
+          } > release-assets/termub-${TAG}-release-notes.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file "release-assets/termub-${TAG}-release-notes.txt"
+            gh release upload "$TAG" "$RELEASE_APK" "release-assets/termub-${TAG}-sha256sums" --clobber
+          else
+            gh release create "$TAG" "$RELEASE_APK" "release-assets/termub-${TAG}-sha256sums" --title "TermUB ${TAG}" --notes-file "release-assets/termub-${TAG}-release-notes.txt"
+          fi
+          echo "Published GitHub Release $TAG with $RELEASE_APK"

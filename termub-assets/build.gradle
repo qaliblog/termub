@@ -90,10 +90,17 @@ def compareDebVersion(String a, String b) {
  * asset from the APK. Returns [filename, version, url] or null when the
  * directory cannot be listed.
  */
-def resolveAptPoolDeb(String poolDirUrl, String pkgName, String arch) {
+def resolveAptPoolDeb(String poolDirUrl, String pkgName, String arch,
+                      String preferredVersion = null, Map listingCache = null) {
     try {
         String base = poolDirUrl.endsWith('/') ? poolDirUrl : poolDirUrl + '/'
-        String listing = new URL(base).getText('UTF-8')
+        String listing = null
+        if (listingCache != null && listingCache.containsKey(base)) {
+            listing = listingCache[base]
+        } else {
+            listing = new URL(base).getText('UTF-8')
+            if (listingCache != null) listingCache[base] = listing
+        }
         String prefix = pkgName + '_'
         String suffix = '_' + arch + '.deb'
         def candidates = []
@@ -114,6 +121,30 @@ def resolveAptPoolDeb(String poolDirUrl, String pkgName, String arch) {
             }
         }
         if (candidates.isEmpty()) return null
+        // For Ubuntu archive pools the same directory can hold packages from several
+        // distro suites (e.g. glibc 2.35 jammy + 2.39 noble + 2.41 newer). When the
+        // manifest pins an upstream version series, prefer the newest roll inside
+        // that same series so a point-release bump resolves while the ABI/suite stays
+        // aligned with the rest of the manifest.
+        String preferredSeries = null
+        if (preferredVersion) {
+            def v = preferredVersion
+            int colon = v.indexOf(':')
+            if (colon >= 0) v = v.substring(colon + 1)
+            int dash = v.indexOf('-')
+            preferredSeries = dash >= 0 ? v.substring(0, dash) : v
+        }
+        if (preferredSeries) {
+            def sameSeries = candidates.findAll { x ->
+                def v = x.version
+                int colon = v.indexOf(':')
+                if (colon >= 0) v = v.substring(colon + 1)
+                int dash = v.indexOf('-')
+                def series = dash >= 0 ? v.substring(0, dash) : v
+                return series == preferredSeries
+            }
+            if (!sameSeries.isEmpty()) candidates = sameSeries
+        }
         candidates.sort { x, y -> compareDebVersion(x.version, y.version) }
         return candidates.last()
     } catch (Exception e) {
@@ -812,10 +843,25 @@ task prepareTermUBAssets {
             staging.mkdirs()
 
             def failedPackages = []
+            def libListingCache = [:]
             box64Libs.packages.each { pkg ->
                 try {
-                    def debFile = new File(termubDownloadsDir, pkg.filename)
-                    downloadAsset("box64libs-" + pkg.name, pkg.url, pkg.sha256, debFile, termubOffline)
+                    def pinnedBasename = new File(pkg.filename).name
+                    def stem = pinnedBasename.endsWith('.deb') ? pinnedBasename.substring(0, pinnedBasename.length() - 4) : pinnedBasename
+                    def lastUnderscore = stem.lastIndexOf('_')
+                    def arch = lastUnderscore > 0 ? stem.substring(lastUnderscore + 1) : 'amd64'
+                    def rest = lastUnderscore > 0 ? stem.substring(0, lastUnderscore) : stem
+                    def pinnedVersion = rest.startsWith(pkg.name + '_') ? rest.substring(pkg.name.length() + 1) : null
+                    def resolved = pkg.pool_dir ? resolveAptPoolDeb(pkg.pool_dir, pkg.name, arch, pinnedVersion, libListingCache) : null
+                    def pkgFilename = resolved ? resolved.filename : pinnedBasename
+                    def pkgUrl = resolved ? resolved.url : pkg.url
+                    def isPinned = (resolved == null || pkgFilename == pinnedBasename)
+                    def pkgSha = isPinned ? pkg.sha256 : null
+                    if (resolved && !isPinned) {
+                        logger.quiet("  [box64-libs] resolved newest ${pkg.name} from pool: ${pkgFilename}")
+                    }
+                    def debFile = new File(termubDownloadsDir, pkgFilename)
+                    downloadAsset("box64libs-" + pkg.name, pkgUrl, pkgSha, debFile, termubOffline)
                     def pkgDir = new File(termubExtractedDir, 'box64libs-' + pkg.name)
                     if (pkgDir.exists()) pkgDir.deleteDir()
                     pkgDir.mkdirs()
