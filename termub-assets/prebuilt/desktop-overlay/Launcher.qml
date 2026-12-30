@@ -123,11 +123,17 @@ FocusScope {
         if (animateTimer.nextState == "drawer")
             return;
 
-        if (lockedVisible && state == "") {
+        if (lockedVisible) {
             panel.dismissTimer.stop();
             fadeOutAnimation.stop();
-            switchToNextState("visible")
-        } else if (!lockedVisible && (state == "visible" || state == "drawer")) {
+            // TermUB: lockedVisible can briefly flicker false during a display
+            // rotation (lockAllowed depends on transient panel state). A hide
+            // queued during the flicker would fire after the lock came back and
+            // leave the launcher hidden forever, so always override it while
+            // there is any pending state change or we are not already visible.
+            if (state !== "visible" || animateTimer.running)
+                switchToNextState("visible")
+        } else if (state == "visible" || state == "drawer") {
             hide();
         }
     }
@@ -305,6 +311,10 @@ FocusScope {
         interval: 1
         property string nextState: ""
         onTriggered: {
+            // TermUB: never let a stale hide request win while the launcher is
+            // locked visible (e.g. a display rotation made lockedVisible flicker).
+            if (root.lockedVisible && nextState !== "drawer")
+                nextState = "visible";
             // switching to an intermediate state here to make sure all the
             // values are restored, even if we were already in the target state
             root.state = "tmp"

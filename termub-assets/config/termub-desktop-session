@@ -1051,24 +1051,32 @@ while true; do
     log "Lomiri shell exited."
     break
   fi
-  # Poll fast: the delay between the shell painting and this loop noticing it is
-  # part of the time until the desktop services (clock, application) start.
-  sleep 0.1
-  FRAME_ITER=$((FRAME_ITER + 1))
+  # Poll fast only until the first frame arrives: the delay between the shell
+  # painting and this loop noticing it is part of the time until the desktop
+  # services (clock, application) start. After that, slow down: every iteration
+  # spawns processes (sleep, and during startup od/tr), and under proot each
+  # spawn is expensive enough to cost measurable CPU on an idle desktop.
+  if [ "${FRAME_REPORTED}" = "0" ]; then
+    sleep 0.1
+    FRAME_ITER=$((FRAME_ITER + 1))
 
-  _seq=$(read_u32 24 "${FB_PATH}")
-  case "${_seq:-x}" in ''|*[!0-9]*) _seq=0 ;; esac
-  if [ "${_seq}" -gt 0 ] && [ "${FRAME_REPORTED}" = "0" ]; then
-    FRAME_REPORTED=1
-    write_stage "Ready"
-    log "Desktop frames are flowing (frame ${_seq}); the Android view is receiving them."
-    start_desktop_services
-  fi
+    _seq=$(read_u32 24 "${FB_PATH}")
+    case "${_seq:-x}" in ''|*[!0-9]*) _seq=0 ;; esac
+    if [ "${_seq}" -gt 0 ]; then
+      FRAME_REPORTED=1
+      write_stage "Ready"
+      log "Desktop frames are flowing (frame ${_seq}); the Android view is receiving them."
+      start_desktop_services
+    fi
 
-  # Never leave the desktop without its services, even if no frame ever arrives
-  # (a bridge bug would otherwise silently yield a timeless, empty desktop).
-  if [ "${FRAME_REPORTED}" = "0" ] && [ "${FRAME_ITER}" -ge 10 ]; then
-    start_desktop_services
+    # Never leave the desktop without its services, even if no frame ever arrives
+    # (a bridge bug would otherwise silently yield a timeless, empty desktop).
+    if [ "${FRAME_REPORTED}" = "0" ] && [ "${FRAME_ITER}" -ge 10 ]; then
+      start_desktop_services
+    fi
+  else
+    sleep 2
+    FRAME_ITER=$((FRAME_ITER + 1))
   fi
 
   # An application the shell refused (or that died) leaves the desktop blank; say
@@ -1092,7 +1100,8 @@ while true; do
 
   # A shell that hit a fatal error can hang instead of exiting, which would leave
   # this loop reporting healthy frames from a frozen compositor.
-  if [ "${LOMIRI_FATAL_REPORTED:-0}" = "0" ] && [ -f "${XDG_RUNTIME_DIR}/lomiri.log" ] &&
+  if [ "${LOMIRI_FATAL_REPORTED:-0}" = "0" ] && [ $((FRAME_ITER % 10)) -eq 0 ] &&
+     [ -f "${XDG_RUNTIME_DIR}/lomiri.log" ] &&
      grep -qa "Mir fatal error" "${XDG_RUNTIME_DIR}/lomiri.log"; then
     LOMIRI_FATAL_REPORTED=1
     log "WARNING: the Lomiri shell reported a fatal error; the desktop is frozen."

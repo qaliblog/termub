@@ -42,7 +42,12 @@ _log_file = None
 
 def log(msg):
     global _log_file
-    line = "[%s] %s" % (time.strftime("%H:%M:%S"), msg)
+    now = time.time()
+    line = "[%s.%03d] %s" % (
+        time.strftime("%H:%M:%S", time.localtime(now)),
+        int((now * 1000) % 1000),
+        msg,
+    )
     try:
         if _log_file is None:
             _log_file = open(LOG_PATH, "a", buffering=1)
@@ -476,7 +481,17 @@ class Manager(dbus.service.Object):
         env["QT_QPA_PLATFORM"] = "wayland"
         env["QSG_RENDER_LOOP"] = "basic"
         env["QT_ENABLE_HIGHDPI_SCALING"] = "0"
-        env["GRID_UNIT_PX"] = "4"
+        env["GRID_UNIT_PX"] = "12"
+        # App QML uses Lomiri toolkit icons (Icon { name: ... }) through the
+        # image://theme provider. Without a theme hint the provider asks Qt's
+        # default Adwaita theme, which lacks most Suru action icons; every miss
+        # triggers a slow icon-theme directory scan on the proot filesystem.
+        env["UITK_ICON_THEME"] = "suru"
+        # Writable QML sources are not cached by default, so every launch used to
+        # recompile the app's QML (and Lomiri's shared components) from scratch.
+        # Share the shell's warm disk cache so later launches load compiled units.
+        env["QML_FORCE_DISK_CACHE"] = "1"
+        env["QML_DISK_CACHE_PATH"] = "/root/.cache/qmlcache"
         env.setdefault("TERM", "xterm-256color")
         env.setdefault("SHELL", "/bin/bash")
         env.setdefault("LANG", "en_US.UTF-8")
@@ -540,43 +555,53 @@ class Manager(dbus.service.Object):
             return False
         rc = unit.proc.poll()
         if rc is None:
-            # keep watching (cheap); children may also exit with parent
-            if unit.control_group:
-                self._refresh_cgroup_pids(unit)
             return True
         self._on_unit_exit(unit, rc)
         return False
 
-    def _refresh_cgroup_pids(self, unit):
-        # Keep the PID list current for apps that fork helpers.
-        cg_dir = os.path.join(CGROUP_ROOT, unit.control_group.lstrip("/"))
+    def _refresh_all_cgroups(self):
+        # Keep the PID lists current for apps that fork helpers. One shared
+        # scan per second replaces a per-unit `ps` every 200 ms, which was
+        # costly under proot and could stall the D-Bus loop during launches.
+        units = [
+            u for u in self.units.values()
+            if u.control_group and u.proc is not None and u.proc.poll() is None
+        ]
+        if not units:
+            return True
         try:
-            pids = set()
             out = subprocess.run(
                 ["ps", "-A", "-o", "pid=,ppid="],
                 capture_output=True,
                 text=True,
                 timeout=2,
             ).stdout
-            children = {}
-            for line in out.splitlines():
-                parts = line.split()
-                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                    children.setdefault(int(parts[1]), []).append(int(parts[0]))
-            stack = [unit.main_pid]
-            while stack:
-                p = stack.pop()
-                if p in pids:
-                    continue
-                pids.add(p)
-                stack.extend(children.get(p, []))
-            if pids:
-                for fname in ("tasks", "cgroup.procs"):
-                    with open(os.path.join(cg_dir, fname), "w") as f:
-                        for p in sorted(pids):
-                            f.write("%d\n" % p)
         except Exception:
-            pass
+            return True
+        children = {}
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                children.setdefault(int(parts[1]), []).append(int(parts[0]))
+        for unit in units:
+            cg_dir = os.path.join(CGROUP_ROOT, unit.control_group.lstrip("/"))
+            try:
+                pids = set()
+                stack = [unit.main_pid]
+                while stack:
+                    p = stack.pop()
+                    if p in pids:
+                        continue
+                    pids.add(p)
+                    stack.extend(children.get(p, []))
+                if pids:
+                    for fname in ("tasks", "cgroup.procs"):
+                        with open(os.path.join(cg_dir, fname), "w") as f:
+                            for p in sorted(pids):
+                                f.write("%d\n" % p)
+            except Exception:
+                pass
+        return True
 
     def _on_unit_exit(self, unit, rc):
         if unit.removed:
@@ -660,6 +685,7 @@ def main():
         log("ERROR: %s already owned on this bus; exiting" % BUS_NAME)
         return 1
     manager = Manager(bus)
+    GLib.timeout_add(1000, manager._refresh_all_cgroups)
     loop = GLib.MainLoop()
 
     def _quit(*_args):

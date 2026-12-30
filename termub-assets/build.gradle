@@ -1201,7 +1201,11 @@ task prepareTermUBDesktopAssets {
             'OrientedShell.qml'        : 'usr/share/lomiri/OrientedShell.qml',
             'Launcher.qml'             : 'usr/share/lomiri/Launcher/Launcher.qml',
             'Stage.qml'                : 'usr/share/lomiri/Stage/Stage.qml',
+            'Panel.qml'                : 'usr/share/lomiri/Panel/Panel.qml',
             'terminal.ubports.conf'    : 'root/.config/terminal.ubports/terminal.ubports.conf',
+            // Reflow-capable QMLTermWidget: re-wraps history/screen lines on width
+            // changes (rotation) instead of clipping them at the old column count.
+            'libqmltermwidget.so'      : 'usr/lib/aarch64-linux-gnu/qt5/qml/QMLTermWidget/libqmltermwidget.so',
             // Patched Mir virtual display platform: watches /run/termub/display-resize
             // and applies live output resizes so rotation keeps the session alive.
             'server-virtual.so.23'     : 'usr/lib/aarch64-linux-gnu/mir/server-platform/server-virtual.so.23',

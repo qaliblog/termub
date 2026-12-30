@@ -43,7 +43,32 @@ Item {
         function onFormFactorChanged() { calculateUsageMode(); }
     }
 
-    onWidthChanged: calculateUsageMode();
+    // TermUB: touch-friendly scaling. Lomiri's default grid unit (8) assumes a
+    // desktop-sized display, which leaves the launcher, top panel, dialogs and
+    // edge gestures too small to tap reliably on a phone. Scale the grid unit with
+    // the output's short edge (16 on the 614 px-default guest output) so every
+    // shell element keeps the same physical proportions at any render resolution
+    // and orientation. The toolkit derives gu()/dp() from this value, so this is
+    // real layout scaling rather than a transformed/blurred image. Re-assert it
+    // whenever the toolkit resets it (display or orientation changes).
+    function applyTermubGridUnit() {
+        // Use the output's own size (not root.width/height, which is derived from the
+        // grid unit via implicitWidth and would feed back into the calculation).
+        var screenWidth = QtQuickWindow.Screen.width;
+        var screenHeight = QtQuickWindow.Screen.height;
+        if (!(screenWidth > 0) || !(screenHeight > 0)) return;
+        var shortEdge = Math.min(screenWidth, screenHeight);
+        var want = 16.0 * shortEdge / 614.0;
+        if (Math.abs(units.gridUnit - want) > 0.05) {
+            units.gridUnit = want;
+        }
+    }
+    onWidthChanged: { calculateUsageMode(); applyTermubGridUnit(); }
+    onHeightChanged: applyTermubGridUnit();
+    Connections {
+        target: units
+        function onGridUnitChanged() { root.applyTermubGridUnit(); }
+    }
     property var overrideDeviceName: Screens.count > 1 ? "desktop" : false
 
     DeviceConfiguration {
@@ -200,6 +225,7 @@ Item {
         }
 
         calculateUsageMode();
+        applyTermubGridUnit();
 
         // We need to manually update this on startup as the binding
         // below doesn't seem to have any effect at that stage

@@ -153,6 +153,12 @@ public final class LomiriDesktopDisplay {
     private LocalServerSocket mInputServer;
     private volatile LocalSocket mInputClient;
     private volatile OutputStream mInputOut;
+    /**
+     * Called after an input record is written to the guest. The view uses this to wake its
+     * frame-poll loop right away instead of waiting out an idle poll interval, so slowing
+     * the poll loop down while the desktop is idle does not add input latency.
+     */
+    private volatile Runnable mInputListener;
     /** Whether the "no bridge connected" warning has been logged for the current outage. */
     private boolean mLoggedMissingInput;
     private Thread mInputAcceptThread;
@@ -796,6 +802,11 @@ public final class LomiriDesktopDisplay {
         return mInputOut != null;
     }
 
+    /** Set (or clear, with null) the callback run after input is sent to the guest. */
+    public void setInputListener(@Nullable Runnable listener) {
+        mInputListener = listener;
+    }
+
     /** Send a touch event; coordinates are in frame pixels. Clicks with the left button. */
     public void sendTouch(int action, float x, float y) {
         sendTouch(action, x, y, POINTER_BUTTON_LEFT);
@@ -880,7 +891,10 @@ public final class LomiriDesktopDisplay {
         } catch (IOException e) {
             Log.w(LOG_TAG, "Input write failed, dropping client", e);
             closeInputClient();
+            return;
         }
+        Runnable listener = mInputListener;
+        if (listener != null) listener.run();
     }
 
     private synchronized void closeInputClient() {

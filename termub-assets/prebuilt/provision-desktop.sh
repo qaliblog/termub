@@ -125,7 +125,8 @@ cp "${SESSION_SCRIPT}" "${STAGE_DIR}/termub-desktop-session"
 DESKTOP_OVERLAY_DIR="${SCRIPT_DIR}/desktop-overlay"
 if [ -d "${DESKTOP_OVERLAY_DIR}" ]; then
   for _ov in termub-fake-systemd.py termub-cursor-shim.so termub-udev-input-shim.so \
-             OrientedShell.qml Launcher.qml Stage.qml terminal.ubports.conf \
+             OrientedShell.qml Launcher.qml Stage.qml Panel.qml terminal.ubports.conf \
+             libqmltermwidget.so \
              server-virtual.so.23 graphics-wayland.so.23 termub-input-state \
              termub-clipboard; do
     if [ -f "${DESKTOP_OVERLAY_DIR}/${_ov}" ]; then
@@ -794,7 +795,7 @@ chmod 755 /rootfs/tmp/termub-guest-provision.sh
 # extracts the same script from the desktop assets over it.
 mkdir -p /rootfs/usr/local/bin /rootfs/usr/local/lib \
   /rootfs/usr/share/lomiri/Launcher /rootfs/usr/share/lomiri/Stage \
-  /rootfs/root/.config/terminal.ubports
+  /rootfs/usr/share/lomiri/Panel /rootfs/root/.config/terminal.ubports
 cp /bridge/termub-desktop-session /rootfs/usr/local/bin/termub-desktop-session
 chmod 755 /rootfs/usr/local/bin/termub-desktop-session
 
@@ -806,7 +807,7 @@ chroot /rootfs /bin/bash /tmp/termub-guest-provision.sh
 # bridge wins over the in-guest compile, matching the verified device binary.
 mkdir -p /rootfs/usr/local/bin /rootfs/usr/local/lib /rootfs/usr/bin \
   /rootfs/usr/share/lomiri/Launcher /rootfs/usr/share/lomiri/Stage \
-  /rootfs/root/.config/terminal.ubports
+  /rootfs/usr/share/lomiri/Panel /rootfs/root/.config/terminal.ubports
 for _ov in termub-fake-systemd.py termub-cursor-shim.so; do
   if [ -f "/bridge/${_ov}" ]; then
     install -m 0755 "/bridge/${_ov}" "/rootfs/usr/local/bin/${_ov}"
@@ -835,7 +836,13 @@ fi
 [ -f /bridge/OrientedShell.qml ] && cp /bridge/OrientedShell.qml /rootfs/usr/share/lomiri/OrientedShell.qml
 [ -f /bridge/Launcher.qml ] && cp /bridge/Launcher.qml /rootfs/usr/share/lomiri/Launcher/Launcher.qml
 [ -f /bridge/Stage.qml ] && cp /bridge/Stage.qml /rootfs/usr/share/lomiri/Stage/Stage.qml
+[ -f /bridge/Panel.qml ] && cp /bridge/Panel.qml /rootfs/usr/share/lomiri/Panel/Panel.qml
 [ -f /bridge/terminal.ubports.conf ] && cp /bridge/terminal.ubports.conf /rootfs/root/.config/terminal.ubports/terminal.ubports.conf
+# Reflow-capable QMLTermWidget plugin (re-wraps on rotation).
+if [ -f /bridge/libqmltermwidget.so ]; then
+  mkdir -p /rootfs/usr/lib/aarch64-linux-gnu/qt5/qml/QMLTermWidget
+  install -m 0644 /bridge/libqmltermwidget.so /rootfs/usr/lib/aarch64-linux-gnu/qt5/qml/QMLTermWidget/libqmltermwidget.so
+fi
 if [ -f /bridge/termub-mir-bridge.prebuilt ]; then
   install -m 0755 /bridge/termub-mir-bridge.prebuilt /rootfs/usr/local/bin/termub-mir-bridge
 fi

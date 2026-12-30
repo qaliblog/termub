@@ -132,6 +132,17 @@ struct bridge {
        motion that only delivers the enter event. */
     bool pointer_homed;
 
+    /* Output extents Mir's zwlr_virtual_pointer_v1 captured when the pointer was
+       created. Mir's VirtualPointerV1 caches absolute_motion_area from the output
+       size only in its constructor and never updates it when the output is later
+       resized live. motion_absolute(x, y, x_extent, y_extent) scales the position
+       as x * cached_width / x_extent (same for y), so passing the *current* output
+       size after a portrait <-> landscape resize shrank/misplaced every pointer
+       coordinate. Passing the extents from pointer-creation time makes the scale
+       factor 1, so absolute coordinates map 1:1 regardless of later resizes. */
+    uint32_t vp_x_extent;
+    uint32_t vp_y_extent;
+
     struct wl_shm_pool *pool;
     struct wl_buffer *buffer;
     void *shm_data;
@@ -202,6 +213,10 @@ struct bridge {
        app copy, upload and redraw pixels that are already on screen, and that work competes
        with the compositor for the CPU it needs to answer the *next* input. */
     unsigned unchanged_captures;
+
+    /* Throttle the unchanged-frame message: a blinking cursor alternates changed and
+       unchanged captures every few hundred milliseconds, which used to fill the log. */
+    uint64_t last_unchanged_log_ms;
 
     /* Set when input was injected: capture immediately instead of waiting for the pacing
        interval. Without it a pointer move waits up to a full interval (33 ms) before the
@@ -411,18 +426,24 @@ static void pointer_move_to(struct bridge *b, int32_t x, int32_t y) {
     if (y < 0) y = 0;
     if ((uint32_t)x >= b->width) x = (int32_t)b->width - 1;
     if ((uint32_t)y >= b->height) y = (int32_t)b->height - 1;
+    /* Use the extents Mir cached when it created the virtual pointer (see
+       struct bridge::vp_x_extent): with x_extent == cached width the compositor's
+       scaled position is the target coordinate itself, even if the output has
+       since been resized for landscape/portrait. */
+    uint32_t x_extent = b->vp_x_extent ? b->vp_x_extent : b->width;
+    uint32_t y_extent = b->vp_y_extent ? b->vp_y_extent : b->height;
     if (!b->pointer_homed) {
         zwlr_virtual_pointer_v1_motion_absolute(b->pointer, next_event_time(b), 0, 0,
-                                                b->width, b->height);
+                                                x_extent, y_extent);
         zwlr_virtual_pointer_v1_frame(b->pointer);
         zwlr_virtual_pointer_v1_motion_absolute(b->pointer, next_event_time(b),
                                                 b->width - 1, b->height - 1,
-                                                b->width, b->height);
+                                                x_extent, y_extent);
         zwlr_virtual_pointer_v1_frame(b->pointer);
         b->pointer_homed = true;
     }
     zwlr_virtual_pointer_v1_motion_absolute(b->pointer, next_event_time(b), (uint32_t)x,
-                                            (uint32_t)y, b->width, b->height);
+                                            (uint32_t)y, x_extent, y_extent);
     zwlr_virtual_pointer_v1_frame(b->pointer);
 }
 
@@ -814,7 +835,15 @@ static void sc_buffer(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32
         }
     }
 
-    create_shm_buffer(b, width, height, stride, format);
+    /* Reuse the capture buffer as long as the format and geometry match. The
+       compositor sends a buffer event for every frame; creating a fresh memfd,
+       mmapping and faulting it in, plus a new wl_shm pool/buffer, for every
+       capture cost several trapped syscalls per frame under proot and forced
+       the compositor to remap a multi-megabyte buffer each time. */
+    if (!b->have_buffer || !b->buffer || b->shm_format != format ||
+        b->buf_width != width || b->buf_height != height || b->buf_stride != stride) {
+        create_shm_buffer(b, width, height, stride, format);
+    }
     if (b->sc_version < 3) sc_send_copy(b);
 }
 
@@ -868,8 +897,13 @@ static void sc_ready(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32_
            a static desktop, or a capture requested between two changes. Publishing it
            again would only make the app copy and upload the same pixels, so the app would
            burn CPU presenting a frame, and the guest CPU is what draws the next one. */
-        if (b->unchanged_captures++ == 0)
-            log_msg("the compositor served an unchanged frame; not publishing it again");
+        if (b->unchanged_captures++ == 0) {
+            uint64_t now = now_ms();
+            if (!b->last_unchanged_log_ms || now - b->last_unchanged_log_ms >= 10000) {
+                log_msg("the compositor served an unchanged frame; not publishing it again");
+                b->last_unchanged_log_ms = now;
+            }
+        }
         sc_finish(b);
         return;
     }
@@ -1107,6 +1141,10 @@ static int connect_display(struct bridge *b) {
     install_keymap(b);
     b->pointer_homed = false;
     if (b->vp_manager && b->seat) {
+        /* This is the geometry Mir sees when creating the virtual pointer, which
+           Mir caches for all later absolute motions (see vp_x_extent). */
+        b->vp_x_extent = b->width;
+        b->vp_y_extent = b->height;
         b->pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(b->vp_manager, b->seat);
     }
     if (!b->pointer)
@@ -1201,8 +1239,9 @@ int main(int argc, char **argv) {
        interval entirely (struct bridge::force_capture), which is what keeps a pointer move
        from waiting for the next tick. */
     const uint64_t ACTIVE_CAPTURE_MS = 16;
-    const uint64_t SETTLING_CAPTURE_MS = 33;
-    const uint64_t IDLE_CAPTURE_MS = 66;
+    const uint64_t SETTLING_CAPTURE_MS = 50;
+    const uint64_t SLOW_CAPTURE_MS = 500;
+    const uint64_t IDLE_CAPTURE_MS = 1000;
     uint64_t last_capture = 0;
 
     while (true) {
@@ -1256,7 +1295,26 @@ int main(int argc, char **argv) {
             break;
         }
 
-        int ret = poll(pfds, nfds, 10);
+        /* Wake when the next capture is due (or for the watchdog while a capture is in
+           flight). The poll timeout used to be a fixed 10 ms: while idle that is 100
+           trapped wakeups a second under proot for nothing, whereas input still wakes
+           poll() immediately through its socket. */
+        uint64_t quiet_ms = b.last_change_ms ? now - b.last_change_ms : UINT64_MAX;
+        uint64_t capture_interval = quiet_ms < 300 ? ACTIVE_CAPTURE_MS
+            : (quiet_ms < 1500 ? SETTLING_CAPTURE_MS
+            : (quiet_ms < 6000 ? SLOW_CAPTURE_MS : IDLE_CAPTURE_MS));
+        uint64_t poll_wait = 1000;
+        if (b.capture_pending) {
+            uint64_t elapsed = b.capture_started_ms ? now - b.capture_started_ms : 0;
+            poll_wait = elapsed < b.capture_timeout_ms ? b.capture_timeout_ms - elapsed : 0;
+        } else if (!b.force_capture) {
+            uint64_t since = now - last_capture;
+            poll_wait = since < capture_interval ? capture_interval - since : 0;
+        }
+        if (poll_wait > 1000) poll_wait = 1000;
+        int poll_ms = (int)poll_wait;
+
+        int ret = poll(pfds, nfds, poll_ms);
         if (ret > 0 && (pfds[0].revents & POLLIN)) {
             wl_display_read_events(b.display);
             wl_display_dispatch_pending(b.display);
@@ -1308,10 +1366,15 @@ int main(int argc, char **argv) {
         }
 
         /* Capture pacing: fast while frames are changing, slower once the desktop has
-           settled, and immediately after input (see force_capture). */
-        uint64_t quiet_ms = b.last_change_ms ? now - b.last_change_ms : UINT64_MAX;
-        uint64_t capture_interval = quiet_ms < 500 ? ACTIVE_CAPTURE_MS
-            : (quiet_ms < 4000 ? SETTLING_CAPTURE_MS : IDLE_CAPTURE_MS);
+           settled, and immediately after input (see force_capture). A software-rendered
+           compositor renders and reads back the whole output on every capture, so an
+           idle desktop must not keep asking for frames: after a short settling window
+           the interval backs off to once a second, and input wakes the loop immediately. */
+        now = now_ms();
+        quiet_ms = b.last_change_ms ? now - b.last_change_ms : UINT64_MAX;
+        capture_interval = quiet_ms < 300 ? ACTIVE_CAPTURE_MS
+            : (quiet_ms < 1500 ? SETTLING_CAPTURE_MS
+            : (quiet_ms < 6000 ? SLOW_CAPTURE_MS : IDLE_CAPTURE_MS));
         if (!b.capture_pending && (b.force_capture || now - last_capture >= capture_interval)) {
             b.force_capture = false;
             if (b.serial < UINT32_MAX) b.serial++;

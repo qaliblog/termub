@@ -64,11 +64,16 @@ public final class LomiriDesktopView extends View {
      * waiting more than a few milliseconds for the next look.
      */
     private static final long ACTIVE_POLL_MS = 4;
-    /** Poll interval for a streaming guest that has shown nothing new for a while. */
-    private static final long SLOW_POLL_MS = 16;
-    /** After this long with no frames, slow the poll loop down to save battery. */
+    /**
+     * Poll interval for a streaming guest that has been idle for a while. The guest only
+     * publishes frames on change (input or its own animations), and input wakes this loop
+     * immediately (see {@link #wakeRenderLoop}), so while nothing is happening there is no
+     * reason to wake up every 16 ms - that idle polling alone cost ~5% of a CPU core.
+     */
+    private static final long SLOW_POLL_MS = 100;
+    /** Poll interval while no frame has ever arrived or the guest is not streaming. */
     private static final long IDLE_INTERVAL_MS = 100;
-    /** How long after the last presented frame before the poll loop eases off. */
+    /** How long after the last frame or input before the poll loop eases off. */
     private static final long ACTIVE_WINDOW_MS = 2000L;
     /** Delay before the view says anything about missing frames. */
     private static final float SPINNER_RADIUS_DP = 40f;
@@ -286,8 +291,11 @@ public final class LomiriDesktopView extends View {
     private int mFramesPresented;
     private int mNextFrameLog;
     private int mNoticesLogged;
-    /** When a frame was last presented, so the poll loop can tell active from idle. */
-    private long mLastFrameAt = SystemClock.elapsedRealtime();
+    /** When a frame or input last happened, so the poll loop can tell active from idle. */
+    private long mLastActivityAt = SystemClock.elapsedRealtime();
+    /** Lock/flag used to wake the poll loop early when input is sent to the guest. */
+    private final Object mPollLock = new Object();
+    private boolean mPollWake;
 
     public LomiriDesktopView(Context context, AttributeSet attrs) {
         super(context, attrs);
@@ -320,6 +328,29 @@ public final class LomiriDesktopView extends View {
 
     public void setDisplay(LomiriDesktopDisplay display) {
         mDisplay = display;
+        if (display != null) display.setInputListener(this::wakeRenderLoop);
+    }
+
+    /**
+     * Wake the frame-poll loop and mark the desktop as active. Called after every input
+     * record is sent: the guest answers input with fresh frames within milliseconds, so
+     * the loop must switch back to fast polling immediately rather than finish an idle
+     * sleep first.
+     */
+    private void wakeRenderLoop() {
+        mLastActivityAt = SystemClock.elapsedRealtime();
+        synchronized (mPollLock) {
+            mPollWake = true;
+            mPollLock.notifyAll();
+        }
+    }
+
+    /** Sleep up to {@code ms}, returning early after a wake request or interrupt. */
+    private void pollWait(long ms) throws InterruptedException {
+        synchronized (mPollLock) {
+            if (!mPollWake && ms > 0) mPollLock.wait(ms);
+            mPollWake = false;
+        }
     }
 
     private void initHandleSizes() {
@@ -386,6 +417,9 @@ public final class LomiriDesktopView extends View {
     private void stopRenderThread() {
         Thread thread = mRenderThread;
         mRenderThread = null;
+        synchronized (mPollLock) {
+            mPollLock.notifyAll();
+        }
         if (thread != null) {
             try {
                 thread.join(1000);
@@ -410,7 +444,7 @@ public final class LomiriDesktopView extends View {
             Bitmap frame = display != null ? display.pollFrame() : null;
 
             if (frame != null) {
-                mLastFrameAt = SystemClock.elapsedRealtime();
+                mLastActivityAt = SystemClock.elapsedRealtime();
                 if (stageFrame(frame)) postInvalidateOnAnimation();
             } else if (!mFrameShown) {
                 // Nothing has ever reached the screen: repaint so the notice is redrawn with the
@@ -426,13 +460,13 @@ public final class LomiriDesktopView extends View {
                 interval = FRAME_INTERVAL_MS;
             } else if (display != null
                     && display.getProducerState() == LomiriDesktopDisplay.STATE_STREAMING) {
-                interval = SystemClock.elapsedRealtime() - mLastFrameAt < ACTIVE_WINDOW_MS
+                interval = SystemClock.elapsedRealtime() - mLastActivityAt < ACTIVE_WINDOW_MS
                     ? ACTIVE_POLL_MS : SLOW_POLL_MS;
             } else {
                 interval = IDLE_INTERVAL_MS;
             }
             try {
-                Thread.sleep(interval);
+                pollWait(interval);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;

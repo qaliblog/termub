@@ -1022,8 +1022,25 @@ public final class TermuxInstaller {
                             extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
                                 + "/guest/usr/share/lomiri/Stage/Stage.qml",
                                 new File(lomiriDir, "Stage/Stage.qml"));
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/share/lomiri/Panel/Panel.qml",
+                                new File(lomiriDir, "Panel/Panel.qml"));
                         } catch (Exception e) {
                             Logger.logWarn(LOG_TAG, "No bundled Lomiri QML overlay: " + e.getMessage());
+                        }
+
+                        // Reflow-capable QMLTermWidget plugin: re-wraps Terminal history
+                        // and screen lines when rotation changes the column count, instead
+                        // of clipping lines at the old width.
+                        try {
+                            File termWidgetLib = new File(ubuntuRoot,
+                                "usr/lib/aarch64-linux-gnu/qt5/qml/QMLTermWidget/libqmltermwidget.so");
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/lib/aarch64-linux-gnu/qt5/qml/QMLTermWidget/libqmltermwidget.so",
+                                termWidgetLib);
+                            setExecutable(termWidgetLib);
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled reflow-capable qmltermwidget: " + e.getMessage());
                         }
 
                         // Root's terminal app config: the guest runs as root and the
@@ -1049,16 +1066,18 @@ public final class TermuxInstaller {
                                         Logger.logInfo(LOG_TAG,
                                             "Patched terminal.ubports.conf authenticationRequired=false");
                                     }
-                                    // Existing installs kept the old small default (12); bump
-                                    // the default to the readable 16. A user-chosen font
-                                    // size is left alone.
-                                    String larger = patched.replaceAll(
-                                        "(?m)^fontSize=12\\s*$", "fontSize=16");
-                                    if (!larger.equals(patched)) {
-                                        patched = larger;
+                                    // An older TermUB build forced the font size to 16,
+                                    // which clipped characters in the Qt terminal. Restore
+                                    // the terminal app's default size of 12 (the size the
+                                    // QML is laid out for). Any other user-chosen size is
+                                    // left alone.
+                                    String restored = patched.replaceAll(
+                                        "(?m)^fontSize=16\\s*$", "fontSize=12");
+                                    if (!restored.equals(patched)) {
+                                        patched = restored;
                                         changed = true;
                                         Logger.logInfo(LOG_TAG,
-                                            "Patched terminal.ubports.conf fontSize=16");
+                                            "Patched terminal.ubports.conf fontSize=12");
                                     }
                                     if (changed) {
                                         writeFileBytes(conf, patched.getBytes("UTF-8"));
