@@ -29,6 +29,7 @@ import android.view.inputmethod.InputMethodManager;
 
 import androidx.core.view.WindowInsetsCompat;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import com.termux.shared.termux.shell.command.runner.terminal.TermuxSession;
 
 import androidx.annotation.Nullable;
@@ -52,7 +53,9 @@ import com.termux.shared.termux.settings.preferences.TermuxAppSharedPreferences;
 import org.json.JSONException;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -83,6 +86,11 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
     /** Desktop sessions are background Termux sessions; this name deduplicates them. */
     private static final String DESKTOP_SESSION_NAME = "termub-desktop";
+
+    /** Saved state key for the left sidebar toggle (preserved across activity recreation). */
+    private static final String STATE_SIDEBAR_VISIBLE = "termub_sidebar_visible";
+    /** Shared-runtime control file watched by the guest (1 = visible, 0 = hidden). */
+    private static final String SIDEBAR_STATE_FILE = "sidebar-visible";
 
     /**
      * Longest edge of the guest desktop output, in pixels.
@@ -205,6 +213,9 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
     private LomiriDesktopDisplay mDisplay;
     private LomiriDesktopView mDesktopSurface;
+    /** Left launcher/sidebar state. Always hidden on a fresh desktop launch. */
+    private boolean mSidebarVisible;
+    private ImageButton mSidebarButton;
     private ExtraKeysView mExtraKeysView;
     private View mKeyboardContainer;
     private boolean mSoftKeyboardVisible;
@@ -262,8 +273,14 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     /** Mir modifier bits the bridge presses around the key (see termub-mir-bridge.c). */
     private static final int MOD_CTRL = 1;
     private static final int MOD_ALT = 2;
-    /** How long the compositor gets to apply the live output resize before the desktop is restarted. */
-    private static final long FAST_ROTATION_TIMEOUT_MS = 1500L;
+    /**
+     * How long the compositor gets to apply the live output resize before the desktop is
+     * restarted. A session with several open windows can take a couple of seconds under
+     * llvmpipe to relayout and acknowledge the new output size; restarting at 1.5s dropped
+     * those windows even though the live resize was still making progress. A healthy
+     * session is still detected as soon as the first frame at the new size arrives.
+     */
+    private static final long FAST_ROTATION_TIMEOUT_MS = 5000L;
     /** A rotation handed to the compositor whose new shape has not been seen yet. */
     private boolean mFastRotationPending;
     private long mFastRotationStartedAt;
@@ -320,6 +337,11 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     public void onCreate(@Nullable Bundle savedInstanceState) {
         Logger.logDebug(LOG_TAG, "onCreate");
         super.onCreate(savedInstanceState);
+
+        // Fresh launch starts with the sidebar hidden; only a system-recreated
+        // activity (saved instance state) keeps its previous state.
+        mSidebarVisible = savedInstanceState != null
+            && savedInstanceState.getBoolean(STATE_SIDEBAR_VISIBLE, false);
 
         mProperties = TermuxAppSharedProperties.getProperties();
         mProperties.loadTermuxPropertiesFromDisk();
@@ -450,6 +472,13 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         mClipboardBridge.start();
 
         findViewById(R.id.lomiri_desktop_terminal_button).setOnClickListener(v -> openTerminal());
+
+        mSidebarButton = findViewById(R.id.lomiri_desktop_sidebar_button);
+        if (mSidebarButton != null) {
+            mSidebarButton.setOnClickListener(v -> toggleSidebar());
+            updateSidebarButton();
+        }
+        writeSidebarState();
 
         Intent serviceIntent = new Intent(this, TermuxService.class);
         startService(serviceIntent);
@@ -639,6 +668,62 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             mTextInputObserver.stopWatching();
             mTextInputObserver = null;
         }
+    }
+
+    /** Toggle the guest launcher/sidebar and publish the state to the running desktop. */
+    private void toggleSidebar() {
+        mSidebarVisible = !mSidebarVisible;
+        updateSidebarButton();
+        writeSidebarState();
+        Log.i(LOG_TAG, "Sidebar toggled " + (mSidebarVisible ? "visible" : "hidden"));
+    }
+
+    private void updateSidebarButton() {
+        if (mSidebarButton == null) return;
+        mSidebarButton.setAlpha(mSidebarVisible ? 1f : 0.55f);
+        mSidebarButton.setSelected(mSidebarVisible);
+        mSidebarButton.setContentDescription(getString(mSidebarVisible
+            ? R.string.action_hide_sidebar : R.string.action_show_sidebar));
+    }
+
+    /**
+     * Publish the sidebar state to /run/termub/sidebar-visible. The guest's
+     * termub-fake-systemd watches it and updates com.lomiri.Shell autohide-launcher,
+     * and a newly started session reads it (together with TERMUB_SIDEBAR_VISIBLE)
+     * before Lomiri starts. Written via a temporary file and rename so the guest
+     * never observes a partially written value.
+     */
+    private void writeSidebarState() {
+        File runtimeDir = LomiriDesktopDisplay.runtimeDir(getFilesDir());
+        if (!runtimeDir.isDirectory() && !runtimeDir.mkdirs()) {
+            Log.w(LOG_TAG, "Cannot create desktop runtime directory " + runtimeDir);
+            return;
+        }
+        File tmp = new File(runtimeDir, SIDEBAR_STATE_FILE + ".tmp");
+        File dst = new File(runtimeDir, SIDEBAR_STATE_FILE);
+        byte[] value = (mSidebarVisible ? "1\n" : "0\n").getBytes(StandardCharsets.US_ASCII);
+        try {
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(value);
+                out.flush();
+            }
+            if (!tmp.renameTo(dst)) {
+                if (dst.exists() && !dst.delete()) {
+                    Log.w(LOG_TAG, "Could not replace sidebar state file " + dst);
+                }
+                if (!tmp.renameTo(dst)) {
+                    Log.w(LOG_TAG, "Could not publish sidebar state to " + dst);
+                }
+            }
+        } catch (IOException e) {
+            Log.w(LOG_TAG, "Could not write sidebar state file", e);
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_SIDEBAR_VISIBLE, mSidebarVisible);
     }
 
     @Override
@@ -1291,6 +1376,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         HashMap<String, String> hostEnv = new HashMap<>();
         hostEnv.put("TERMUB_DESKTOP_WIDTH", String.valueOf(gw));
         hostEnv.put("TERMUB_DESKTOP_HEIGHT", String.valueOf(gh));
+        hostEnv.put("TERMUB_SIDEBAR_VISIBLE", mSidebarVisible ? "1" : "0");
         TermuxSession created = mTermuxService.createTermuxSession(interpreter.getAbsolutePath(),
             new String[]{script.getAbsolutePath()}, null,
             TermuxConstants.TERMUX_HOME_DIR_PATH, false, DESKTOP_SESSION_NAME, hostEnv);

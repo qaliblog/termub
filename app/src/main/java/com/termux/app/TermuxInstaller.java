@@ -1030,6 +1030,9 @@ public final class TermuxInstaller {
                                 + "/guest/usr/share/lomiri/OrientedShell.qml",
                                 new File(lomiriDir, "OrientedShell.qml"));
                             extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/share/lomiri/Shell.qml",
+                                new File(lomiriDir, "Shell.qml"));
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
                                 + "/guest/usr/share/lomiri/Launcher/Launcher.qml",
                                 new File(lomiriDir, "Launcher/Launcher.qml"));
                             extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR

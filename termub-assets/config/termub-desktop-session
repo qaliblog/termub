@@ -333,7 +333,7 @@ apply_desktop_effects_off() {
   # Pin only real installed desktop apps so the Lomiri launcher shows working icons.
   LAUNCHER_ITEMS="['application:///lomiri-terminal-app.desktop', 'application:///lomiri-filemanager-app.desktop', 'application:///lomiri-system-settings.desktop']"
   if command -v dbus-run-session >/dev/null 2>&1; then
-    dbus-run-session -- bash -c "gsettings set com.lomiri.Shell lowgfx true || true; gsettings set com.lomiri.Shell enable-blur false || true; gsettings set com.lomiri.Shell minimize-fast-duration 0 || true; gsettings set com.lomiri.Shell minimize-slow-duration 0 || true; gsettings set com.lomiri.Shell minimize-speed-threshold 1000 || true; gsettings set org.gnome.desktop.interface enable-animations false || true; gsettings set org.gnome.desktop.interface gtk-enable-animations false || true; gsettings set org.gnome.desktop.interface enable-hot-corners false || true; gsettings set org.gnome.desktop.interface font-name 'Adwaita Sans 14' || true; gsettings set org.gnome.desktop.interface document-font-name 'Adwaita Sans 14' || true; gsettings set org.gnome.desktop.interface monospace-font-name 'Adwaita Mono 14' || true; gsettings set org.gnome.desktop.wm.preferences animate-minimize false || true; gsettings set org.gnome.desktop.wm.preferences animate-shade false || true; gsettings set com.lomiri.Shell usage-mode Windowed || true; gsettings set com.lomiri.Shell autohide-launcher false || true; gsettings set com.lomiri.Shell form-factor Desktop || true; gsettings set com.lomiri.Shell launcher-position Left || true; gsettings set com.lomiri.Shell.Launcher items \"${LAUNCHER_ITEMS}\" || true" >/dev/null 2>&1 || true
+    dbus-run-session -- bash -c "gsettings set com.lomiri.Shell lowgfx true || true; gsettings set com.lomiri.Shell enable-blur false || true; gsettings set com.lomiri.Shell minimize-fast-duration 0 || true; gsettings set com.lomiri.Shell minimize-slow-duration 0 || true; gsettings set com.lomiri.Shell minimize-speed-threshold 1000 || true; gsettings set org.gnome.desktop.interface enable-animations false || true; gsettings set org.gnome.desktop.interface gtk-enable-animations false || true; gsettings set org.gnome.desktop.interface enable-hot-corners false || true; gsettings set org.gnome.desktop.interface font-name 'Adwaita Sans 14' || true; gsettings set org.gnome.desktop.interface document-font-name 'Adwaita Sans 14' || true; gsettings set org.gnome.desktop.interface monospace-font-name 'Adwaita Mono 14' || true; gsettings set org.gnome.desktop.wm.preferences animate-minimize false || true; gsettings set org.gnome.desktop.wm.preferences animate-shade false || true; gsettings set com.lomiri.Shell usage-mode Windowed || true; gsettings set com.lomiri.Shell autohide-launcher true || true; gsettings set com.lomiri.Shell form-factor Desktop || true; gsettings set com.lomiri.Shell launcher-position Left || true; gsettings set com.lomiri.Shell.Launcher items \"${LAUNCHER_ITEMS}\" || true" >/dev/null 2>&1 || true
     return 0
   fi
   set_gsettings com.lomiri.Shell lowgfx true
@@ -350,7 +350,7 @@ apply_desktop_effects_off() {
   set_gsettings org.gnome.desktop.wm.preferences animate-minimize false
   set_gsettings org.gnome.desktop.wm.preferences animate-shade false
   set_gsettings com.lomiri.Shell usage-mode Windowed
-  set_gsettings com.lomiri.Shell autohide-launcher false
+  set_gsettings com.lomiri.Shell autohide-launcher true
   set_gsettings com.lomiri.Shell form-factor Desktop
   set_gsettings com.lomiri.Shell launcher-position Left
   set_gsettings com.lomiri.Shell.Launcher items "${LAUNCHER_ITEMS}"
@@ -368,6 +368,32 @@ fi
 # The keys above are cheap to re-assert (a handful of gsettings reads), and a dconf
 # database that lost them (a reinstalled rootfs keeps the home directory but not the
 # system defaults) would otherwise bring every animation back silently.
+
+# ---- Sidebar initial state --------------------------------------------------
+# The sidebar is hidden by default on every fresh desktop launch. The Android
+# host passes its current toggle state (which survives a rotation/session
+# restart inside the same app activity) in TERMUB_SIDEBAR_VISIBLE, and also
+# publishes it in /run/termub/sidebar-visible for live changes while the shell
+# is running (watched by termub-fake-systemd.py). Apply it before the shell reads
+# com.lomiri.Shell autohide-launcher: true = hidden, false = visible.
+SIDEBAR_STATE_FILE="$(dirname "${FB_PATH}")/sidebar-visible"
+_termub_sidebar_value="${TERMUB_SIDEBAR_VISIBLE:-}"
+if [ -r "${SIDEBAR_STATE_FILE}" ]; then
+  _termub_sidebar_file="$(tr -d ' \t\r\n' <"${SIDEBAR_STATE_FILE}" 2>/dev/null || true)"
+  [ -n "${_termub_sidebar_file}" ] && _termub_sidebar_value="${_termub_sidebar_file}"
+fi
+case "${_termub_sidebar_value}" in
+  1|true|TRUE|yes|YES|on|ON|visible|VISIBLE) _termub_sidebar_autohide=false ;;
+  *) _termub_sidebar_autohide=true ;;
+esac
+log "Sidebar initial state: $([ "${_termub_sidebar_autohide}" = false ] && echo visible || echo hidden)"
+if command -v gsettings >/dev/null 2>&1; then
+  if command -v dbus-run-session >/dev/null 2>&1; then
+    dbus-run-session -- gsettings set com.lomiri.Shell autohide-launcher "${_termub_sidebar_autohide}" >/dev/null 2>&1 || true
+  else
+    gsettings set com.lomiri.Shell autohide-launcher "${_termub_sidebar_autohide}" >/dev/null 2>&1 || true
+  fi
+fi
 
 # ---- Keep the bundled desktop stack out of apt upgrades ---------------------
 # The shell and qtmir are built against the exact Lomiri/Mir versions this rootfs

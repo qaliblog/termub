@@ -133,7 +133,14 @@ FocusScope {
             // there is any pending state change or we are not already visible.
             if (state !== "visible" || animateTimer.running)
                 switchToNextState("visible")
-        } else if (state == "visible" || state == "drawer") {
+        } else if (state == "visible" || state == "drawer"
+                   || animateTimer.nextState == "visible"
+                   || animateTimer.nextState == "drawer") {
+            // TermUB: at startup lockedVisible can turn true and back to false
+            // before the 1ms animateTimer has applied the queued "visible"
+            // state. Hide when a show is merely queued as well, otherwise the
+            // timer fires afterwards and leaves the launcher stuck visible
+            // while locked visible is already false.
             hide();
         }
     }

@@ -109,6 +109,7 @@ log "Entering Ubuntu 26.04 LTS and starting the Lomiri desktop session..."
   TERMUB_DESKTOP_INPUT_SOCKET=termub-desktop-input \
   TERMUB_DESKTOP_WIDTH="${TERMUB_DESKTOP_WIDTH:-}" \
   TERMUB_DESKTOP_HEIGHT="${TERMUB_DESKTOP_HEIGHT:-}" \
+  TERMUB_SIDEBAR_VISIBLE="${TERMUB_SIDEBAR_VISIBLE:-0}" \
   /usr/local/bin/termub-desktop-session
 PROOT_STATUS=$?
 log "The guest desktop session ended (proot exit status ${PROOT_STATUS})."

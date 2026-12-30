@@ -1247,6 +1247,7 @@ task prepareTermUBDesktopAssets {
             'termub-clipboard'         : 'usr/local/bin/termub-clipboard',
             'termub-clipboard-shim.so' : 'usr/local/lib/termub-clipboard-shim.so',
             'OrientedShell.qml'        : 'usr/share/lomiri/OrientedShell.qml',
+            'Shell.qml'                : 'usr/share/lomiri/Shell.qml',
             'Launcher.qml'             : 'usr/share/lomiri/Launcher/Launcher.qml',
             'Stage.qml'                : 'usr/share/lomiri/Stage/Stage.qml',
             'Panel.qml'                : 'usr/share/lomiri/Panel/Panel.qml',

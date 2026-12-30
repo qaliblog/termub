@@ -1225,6 +1225,82 @@ FocusScope {
                     }
                 }
 
+                // TermUB: keep normal/floating windows inside the usable desktop
+                // workspace when the sidebar toggles (or the output rotates). The
+                // workspace width is animated, so this runs as the boundary moves;
+                // a window that already fits is left untouched (its size and
+                // position are preserved), and one that does not is moved back in
+                // and only shrunk when it is wider/taller than the workspace.
+                // Minimized/floating-impossible states (maximized, half-maximized,
+                // fullscreen, staged) follow the workspace through their own
+                // state bindings and are skipped here.
+                function termubReflowIntoArea() {
+                    if (_constructing || !windowReady || root.mode !== "windowed")
+                        return;
+                    if (windowState !== WindowStateStorage.WindowStateNormal
+                            && windowState !== WindowStateStorage.WindowStateRestored)
+                        return;
+                    if (visuallyMinimized || appDelegate.state === "spread" || dragging)
+                        return;
+                    if (resizeArea && resizeArea.dragging)
+                        return;
+                    var area = root.availableDesktopArea;
+                    if (!area || area.width <= 0 || area.height <= 0)
+                        return;
+                    var availW = Math.floor(area.width);
+                    var availH = Math.floor(area.height);
+                    var minW = Math.max(units.gu(10), minimumWidth || 0);
+                    var minH = Math.max(units.gu(10), minimumHeight || 0);
+                    var maxW = (maximumWidth > 0 && maximumWidth >= minW) ? maximumWidth : Infinity;
+                    var maxH = (maximumHeight > 0 && maximumHeight >= minH) ? maximumHeight : Infinity;
+                    var curW = windowedWidth;
+                    var curH = windowedHeight;
+                    if (!isFinite(curW) || !isFinite(curH) || curW <= 0 || curH <= 0)
+                        return;
+                    var w = Math.min(Math.max(curW, minW), Math.max(availW, minW));
+                    w = Math.min(w, maxW);
+                    var h = Math.min(Math.max(curH, minH), Math.max(availH, minH));
+                    h = Math.min(h, maxH);
+                    var curX = windowedX;
+                    var curY = windowedY;
+                    if (!isFinite(curX) || !isFinite(curY))
+                        return;
+                    var x = Math.min(Math.max(curX, area.x), area.x + Math.max(0, availW - w));
+                    var y = Math.min(Math.max(curY, area.y), area.y + Math.max(0, availH - h));
+                    if (w > availW) x = area.x;
+                    if (h > availH) y = area.y;
+                    x = Math.round(x);
+                    y = Math.round(y);
+                    w = Math.round(w);
+                    h = Math.round(h);
+                    var restoredState = (appDelegate.state === "restored");
+                    if (Math.abs(w - curW) >= 0.5) windowedWidth = w;
+                    if (Math.abs(h - curH) >= 0.5) windowedHeight = h;
+                    if (Math.abs(x - curX) >= 0.5 || Math.abs(y - curY) >= 0.5) {
+                        if (restoredState) {
+                            // The restored state binds windowedX/Y to restoredX/Y;
+                            // update those so the binding carries the new position.
+                            restoredX = x;
+                            restoredY = y;
+                        } else {
+                            windowedX = x;
+                            windowedY = y;
+                        }
+                    }
+                }
+
+                Connections {
+                    target: root.availableDesktopArea
+                    function onXChanged() { appDelegate.termubReflowIntoArea(); }
+                    function onYChanged() { appDelegate.termubReflowIntoArea(); }
+                    function onWidthChanged() { appDelegate.termubReflowIntoArea(); }
+                    function onHeightChanged() { appDelegate.termubReflowIntoArea(); }
+                }
+                onStateChanged: {
+                    if (appDelegate.state === "normal" || appDelegate.state === "restored")
+                        termubReflowIntoArea();
+                }
+
                 Connections {
                     target: appDelegate
                     function onXChanged() { appDelegate.updateNormalGeometry(); }

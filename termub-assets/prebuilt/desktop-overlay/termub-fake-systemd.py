@@ -21,7 +21,7 @@ import time
 import dbus
 import dbus.mainloop.glib
 import dbus.service
-from gi.repository import GLib
+from gi.repository import GLib, Gio
 
 BUS_NAME = "org.freedesktop.systemd1"
 MANAGER_PATH = "/org/freedesktop/systemd1"
@@ -36,6 +36,10 @@ WAYLAND_HINT = os.path.join(RUNTIME_DIR, "termub-lomiri-wayland")
 CGROUP_ROOT = os.environ.get(
     "LOMIRI_APP_LAUNCH_SYSTEMD_CGROUP_ROOT", "/run/termub/cgroup"
 )
+# The Android host publishes the sidebar/launcher visibility here ("0" hidden,
+# "1" visible). It lives directly in the shared /run/termub directory, next to
+# the framebuffer and the other host/guest control files.
+SIDEBAR_STATE = os.path.join(os.path.dirname(RUNTIME_DIR), "sidebar-visible")
 
 _log_file = None
 
@@ -55,6 +59,80 @@ def log(msg):
         _log_file.flush()
     except Exception:
         pass
+
+
+_sidebar_state = {"last_hidden": None, "settings": None, "monitor": None}
+
+
+def _read_sidebar_visible():
+    """Return True/False from the control file, or None when it is absent/unusable."""
+    try:
+        with open(SIDEBAR_STATE) as f:
+            raw = f.read().strip().lower()
+    except OSError:
+        return None
+    if raw in ("1", "true", "yes", "on", "visible"):
+        return True
+    if raw in ("0", "false", "no", "off", "hidden"):
+        return False
+    return None
+
+
+def apply_sidebar_state(initial=False):
+    """Mirror the host control file into com.lomiri.Shell autohide-launcher.
+
+    autohide-launcher=true means the launcher is hidden (lockedByUser false in
+    Shell.qml); false means it is locked visible. A missing/invalid file is left
+    alone so the session script's startup value (TERMUB_SIDEBAR_VISIBLE, default
+    hidden) stays in effect until the host writes a definite state.
+    """
+    visible = _read_sidebar_visible()
+    if visible is None:
+        if initial:
+            log("sidebar control file %s missing; keeping startup launcher state" % SIDEBAR_STATE)
+        return False
+    hidden = not visible
+    if _sidebar_state["last_hidden"] == hidden:
+        return False
+    try:
+        if _sidebar_state["settings"] is None:
+            _sidebar_state["settings"] = Gio.Settings.new("com.lomiri.Shell")
+        _sidebar_state["settings"].set_boolean("autohide-launcher", hidden)
+        _sidebar_state["last_hidden"] = hidden
+        log("sidebar %s (autohide-launcher=%s)" % ("visible" if visible else "hidden", hidden))
+    except Exception as exc:
+        log("sidebar GSettings update failed (%s); using gsettings fallback" % exc)
+        try:
+            subprocess.Popen(
+                ["gsettings", "set", "com.lomiri.Shell", "autohide-launcher",
+                 "true" if hidden else "false"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            _sidebar_state["last_hidden"] = hidden
+        except Exception as exc2:
+            log("sidebar gsettings fallback failed: %s" % exc2)
+    return False
+
+
+def _sidebar_poll():
+    apply_sidebar_state()
+    return True
+
+
+def setup_sidebar_watcher():
+    apply_sidebar_state(initial=True)
+    try:
+        control_file = Gio.File.new_for_path(SIDEBAR_STATE)
+        monitor = control_file.monitor_file(Gio.FileMonitorFlags.NONE, None)
+        def _on_changed(_monitor, _file, _other, _event_type):
+            GLib.idle_add(apply_sidebar_state)
+            return False
+        monitor.connect("changed", _on_changed)
+        _sidebar_state["monitor"] = monitor
+    except Exception as exc:
+        log("sidebar file monitor unavailable (%s); polling" % exc)
+    # Cheap safety net for filesystems/event queues that drop the watch event.
+    GLib.timeout_add(1000, _sidebar_poll)
 
 
 def esc_path(name):
@@ -687,6 +765,7 @@ def main():
         return 1
     manager = Manager(bus)
     GLib.timeout_add(1000, manager._refresh_all_cgroups)
+    setup_sidebar_watcher()
     loop = GLib.MainLoop()
 
     def _quit(*_args):

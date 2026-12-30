@@ -125,7 +125,7 @@ cp "${SESSION_SCRIPT}" "${STAGE_DIR}/termub-desktop-session"
 DESKTOP_OVERLAY_DIR="${SCRIPT_DIR}/desktop-overlay"
 if [ -d "${DESKTOP_OVERLAY_DIR}" ]; then
   for _ov in termub-fake-systemd.py termub-cursor-shim.so termub-udev-input-shim.so \
-             OrientedShell.qml Launcher.qml Stage.qml Panel.qml terminal.ubports.conf \
+             OrientedShell.qml Shell.qml Launcher.qml Stage.qml Panel.qml terminal.ubports.conf \
              libqmltermwidget.so \
              server-virtual.so.23 graphics-wayland.so.23 termub-input-state \
              termub-clipboard termub-clipboard-shim.so; do
@@ -837,6 +837,7 @@ if [ -f /bridge/graphics-wayland.so.23 ]; then
   install -m 0755 /bridge/graphics-wayland.so.23 /rootfs/usr/lib/aarch64-linux-gnu/mir/server-platform/graphics-wayland.so.23
 fi
 [ -f /bridge/OrientedShell.qml ] && cp /bridge/OrientedShell.qml /rootfs/usr/share/lomiri/OrientedShell.qml
+[ -f /bridge/Shell.qml ] && cp /bridge/Shell.qml /rootfs/usr/share/lomiri/Shell.qml
 [ -f /bridge/Launcher.qml ] && cp /bridge/Launcher.qml /rootfs/usr/share/lomiri/Launcher/Launcher.qml
 [ -f /bridge/Stage.qml ] && cp /bridge/Stage.qml /rootfs/usr/share/lomiri/Stage/Stage.qml
 [ -f /bridge/Panel.qml ] && cp /bridge/Panel.qml /rootfs/usr/share/lomiri/Panel/Panel.qml
