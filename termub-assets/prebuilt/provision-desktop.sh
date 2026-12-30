@@ -125,7 +125,7 @@ cp "${SESSION_SCRIPT}" "${STAGE_DIR}/termub-desktop-session"
 DESKTOP_OVERLAY_DIR="${SCRIPT_DIR}/desktop-overlay"
 if [ -d "${DESKTOP_OVERLAY_DIR}" ]; then
   for _ov in termub-fake-systemd.py termub-cursor-shim.so termub-udev-input-shim.so \
-             OrientedShell.qml Shell.qml Launcher.qml Stage.qml Panel.qml terminal.ubports.conf \
+             OrientedShell.qml Shell.qml Launcher.qml Stage.qml Panel.qml PanelMenu.qml PanelBar.qml terminal.ubports.conf \
              libqmltermwidget.so \
              server-virtual.so.23 graphics-wayland.so.23 termub-input-state \
              termub-clipboard termub-clipboard-shim.so; do
@@ -841,6 +841,8 @@ fi
 [ -f /bridge/Launcher.qml ] && cp /bridge/Launcher.qml /rootfs/usr/share/lomiri/Launcher/Launcher.qml
 [ -f /bridge/Stage.qml ] && cp /bridge/Stage.qml /rootfs/usr/share/lomiri/Stage/Stage.qml
 [ -f /bridge/Panel.qml ] && cp /bridge/Panel.qml /rootfs/usr/share/lomiri/Panel/Panel.qml
+[ -f /bridge/PanelMenu.qml ] && cp /bridge/PanelMenu.qml /rootfs/usr/share/lomiri/Panel/PanelMenu.qml
+[ -f /bridge/PanelBar.qml ] && cp /bridge/PanelBar.qml /rootfs/usr/share/lomiri/Panel/PanelBar.qml
 [ -f /bridge/terminal.ubports.conf ] && cp /bridge/terminal.ubports.conf /rootfs/root/.config/terminal.ubports/terminal.ubports.conf
 # Reflow-capable QMLTermWidget plugin (re-wraps on rotation).
 if [ -f /bridge/libqmltermwidget.so ]; then

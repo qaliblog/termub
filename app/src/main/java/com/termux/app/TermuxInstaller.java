@@ -1041,6 +1041,12 @@ public final class TermuxInstaller {
                             extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
                                 + "/guest/usr/share/lomiri/Panel/Panel.qml",
                                 new File(lomiriDir, "Panel/Panel.qml"));
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/share/lomiri/Panel/PanelMenu.qml",
+                                new File(lomiriDir, "Panel/PanelMenu.qml"));
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/share/lomiri/Panel/PanelBar.qml",
+                                new File(lomiriDir, "Panel/PanelBar.qml"));
                         } catch (Exception e) {
                             Logger.logWarn(LOG_TAG, "No bundled Lomiri QML overlay: " + e.getMessage());
                         }

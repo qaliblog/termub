@@ -1251,6 +1251,8 @@ task prepareTermUBDesktopAssets {
             'Launcher.qml'             : 'usr/share/lomiri/Launcher/Launcher.qml',
             'Stage.qml'                : 'usr/share/lomiri/Stage/Stage.qml',
             'Panel.qml'                : 'usr/share/lomiri/Panel/Panel.qml',
+            'PanelMenu.qml'            : 'usr/share/lomiri/Panel/PanelMenu.qml',
+            'PanelBar.qml'             : 'usr/share/lomiri/Panel/PanelBar.qml',
             'terminal.ubports.conf'    : 'root/.config/terminal.ubports/terminal.ubports.conf',
             // Reflow-capable QMLTermWidget: re-wraps history/screen lines on width
             // changes (rotation) instead of clipping them at the old column count.

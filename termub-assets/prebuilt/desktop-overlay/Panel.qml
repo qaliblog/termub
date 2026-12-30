@@ -25,6 +25,7 @@ import Utils 0.1
 import Lomiri.ApplicationMenu 0.1
 
 import QtQuick.Window 2.2
+import Qt.labs.settings 1.0
 
 import "../ApplicationMenus"
 import "../Components"
@@ -60,6 +61,76 @@ Item {
     property PanelState panelState
 
     property bool temporarilyShown: false
+
+    // TermUB: host-owned fullscreen/helper-navbar state, mirrored through the
+    // shared runtime directory. The guest writes desired actions on tap; the
+    // Android host applies them and publishes the authoritative state back.
+    property bool termubFullscreen: true
+    property bool termubHelperNavbar: true
+    property double termubLastActionAt: 0
+    readonly property color termubPanelIconColor: theme.palette.normal.backgroundText
+    readonly property real termubIconSize: units.gu(1.55)
+
+    function termubBool(value, fallback) {
+        if (typeof value === "boolean") return value;
+        if (typeof value === "number") return value !== 0;
+        var text = String(value).toLowerCase();
+        if (text === "true" || text === "1" || text === "yes" || text === "on") return true;
+        if (text === "false" || text === "0" || text === "no" || text === "off") return false;
+        return fallback;
+    }
+
+    function termubPublishAction() {
+        termubLastActionAt = Date.now();
+        termubActionSettings.setValue("fullscreen", termubFullscreen);
+        termubActionSettings.setValue("helper_navbar", termubHelperNavbar);
+        termubActionSettings.sync();
+    }
+
+    function termubToggleFullscreen() {
+        termubFullscreen = !termubFullscreen;
+        termubPublishAction();
+    }
+
+    function termubToggleHelperNavbar() {
+        termubHelperNavbar = !termubHelperNavbar;
+        termubPublishAction();
+    }
+
+    Settings {
+        id: termubStateSettings
+        fileName: "/run/termub/topbar-state.ini"
+        category: "state"
+    }
+
+    Settings {
+        id: termubActionSettings
+        fileName: "/run/termub/topbar-action.ini"
+        category: "action"
+    }
+
+    Timer {
+        id: termubStatePollTimer
+        interval: 400
+        repeat: true
+        running: true
+        triggeredOnStart: true
+
+        onTriggered: {
+            // Skip polls briefly after a local tap so the new optimistic icon
+            // state does not flicker while the host applies the action.
+            if (Date.now() - root.termubLastActionAt < 800) return;
+            termubStateSettings.sync();
+            var fullscreen = root.termubBool(
+                termubStateSettings.value("fullscreen", root.termubFullscreen),
+                root.termubFullscreen);
+            var helper = root.termubBool(
+                termubStateSettings.value("helper_navbar", root.termubHelperNavbar),
+                root.termubHelperNavbar);
+            if (root.termubFullscreen !== fullscreen) root.termubFullscreen = fullscreen;
+            if (root.termubHelperNavbar !== helper) root.termubHelperNavbar = helper;
+        }
+    }
 
     function temporarilyShow() {
         temporarilyShown = true
@@ -515,6 +586,170 @@ Item {
 
             onEnabledChanged: {
                 if (!enabled) hide();
+            }
+        }
+
+        // TermUB: compact host controls integrated into the real top bar rather
+        // than an Android overlay. They sit immediately left of the live
+        // indicator row (clock/status icons) and reserve their own touch areas,
+        // so the clock and notifications are never covered. Hidden while a
+        // panel/application menu or call hint owns the expanded panel.
+        Item {
+            id: termubTopBarControls
+            objectName: "termubTopBarControls"
+            anchors {
+                top: parent.top
+                right: parent.right
+                rightMargin: Math.min(root.width - units.gu(0.5),
+                                      Math.max(units.gu(0.5), __indicators.rowWidth + units.gu(0.5)))
+            }
+            height: root.minimizedPanelHeight
+            width: termubHelperButton.width + termubFullscreenButton.width
+            visible: opacity > 0
+            opacity: (root.fullyClosed && !callHint.visible && !root.greeterShown) ? 1 : 0
+            Behavior on opacity { LomiriNumberAnimation { duration: LomiriAnimation.SnapDuration } }
+
+            Item {
+                id: termubHelperButton
+                objectName: "termubTopBarHelperNavbar"
+                anchors.right: termubFullscreenButton.left
+                width: units.gu(2.75)
+                height: parent.height
+                Accessible.name: root.termubHelperNavbar ? "Hide helper navbar" : "Show helper navbar"
+                Accessible.role: Accessible.Button
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: units.gu(2.25)
+                    height: width
+                    radius: units.gu(0.35)
+                    color: root.lightMode ? "#000000" : "#FFFFFF"
+                    opacity: termubHelperMouse.pressed ? 0.16 : 0
+                    Behavior on opacity { NumberAnimation { duration: 80 } }
+                }
+
+                Canvas {
+                    id: termubHelperGlyph
+                    anchors.centerIn: parent
+                    width: root.termubIconSize
+                    height: width
+                    opacity: root.termubHelperNavbar ? 1.0 : 0.62
+                    property color strokeColor: root.termubPanelIconColor
+                    property bool helperVisible: root.termubHelperNavbar
+                    onStrokeColorChanged: requestPaint()
+                    onHelperVisibleChanged: requestPaint()
+                    onWidthChanged: requestPaint()
+                    onHeightChanged: requestPaint()
+
+                    onPaint: {
+                        var ctx = getContext("2d");
+                        ctx.clearRect(0, 0, width, height);
+                        ctx.strokeStyle = strokeColor;
+                        ctx.fillStyle = strokeColor;
+                        ctx.lineWidth = Math.max(1, width * 0.085);
+                        ctx.lineJoin = "round";
+                        var x = width * 0.14;
+                        var y = width * 0.20;
+                        var w = width * 0.72;
+                        var h = width * 0.60;
+                        var r = width * 0.09;
+                        ctx.beginPath();
+                        ctx.moveTo(x + r, y);
+                        ctx.lineTo(x + w - r, y);
+                        ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+                        ctx.lineTo(x + w, y + h - r);
+                        ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+                        ctx.lineTo(x + r, y + h);
+                        ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+                        ctx.lineTo(x, y + r);
+                        ctx.quadraticCurveTo(x, y, x + r, y);
+                        ctx.closePath();
+                        ctx.stroke();
+                        if (helperVisible) {
+                            var inset = ctx.lineWidth * 0.5;
+                            ctx.fillRect(x + inset, y + inset, w - inset * 2, h * 0.30);
+                        }
+                    }
+                }
+
+                MouseArea {
+                    id: termubHelperMouse
+                    anchors.fill: parent
+                    hoverEnabled: false
+                    preventStealing: true
+                    onClicked: root.termubToggleHelperNavbar()
+                }
+            }
+
+            Item {
+                id: termubFullscreenButton
+                objectName: "termubTopBarFullscreen"
+                anchors.right: parent.right
+                width: units.gu(2.75)
+                height: parent.height
+                Accessible.name: root.termubFullscreen ? "Exit fullscreen" : "Enter fullscreen"
+                Accessible.role: Accessible.Button
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: units.gu(2.25)
+                    height: width
+                    radius: units.gu(0.35)
+                    color: root.lightMode ? "#000000" : "#FFFFFF"
+                    opacity: termubFullscreenMouse.pressed ? 0.16 : 0
+                    Behavior on opacity { NumberAnimation { duration: 80 } }
+                }
+
+                Canvas {
+                    id: termubFullscreenGlyph
+                    anchors.centerIn: parent
+                    width: root.termubIconSize
+                    height: width
+                    property color strokeColor: root.termubPanelIconColor
+                    property bool fullscreenOn: root.termubFullscreen
+                    onStrokeColorChanged: requestPaint()
+                    onFullscreenOnChanged: requestPaint()
+                    onWidthChanged: requestPaint()
+                    onHeightChanged: requestPaint()
+
+                    onPaint: {
+                        var ctx = getContext("2d");
+                        ctx.clearRect(0, 0, width, height);
+                        ctx.strokeStyle = strokeColor;
+                        ctx.lineWidth = Math.max(1, width * 0.085);
+                        ctx.lineCap = "round";
+                        ctx.lineJoin = "round";
+                        var m = width * 0.16;
+                        var a = width * 0.28;
+                        var r = width - m;
+                        ctx.beginPath();
+                        if (!fullscreenOn) {
+                            // Enter fullscreen: outer corner brackets opening inward.
+                            ctx.moveTo(m + a, m); ctx.lineTo(m, m); ctx.lineTo(m, m + a);
+                            ctx.moveTo(r - a, m); ctx.lineTo(r, m); ctx.lineTo(r, m + a);
+                            ctx.moveTo(r, r - a); ctx.lineTo(r, r); ctx.lineTo(r - a, r);
+                            ctx.moveTo(m + a, r); ctx.lineTo(m, r); ctx.lineTo(m, r - a);
+                        } else {
+                            // Exit fullscreen: inner brackets opening outward.
+                            var c = width * 0.34;
+                            var b = width * 0.19;
+                            var e = width - c;
+                            ctx.moveTo(c - b, c); ctx.lineTo(c, c); ctx.lineTo(c, c - b);
+                            ctx.moveTo(e + b, c); ctx.lineTo(e, c); ctx.lineTo(e, c - b);
+                            ctx.moveTo(e + b, e); ctx.lineTo(e, e); ctx.lineTo(e, e + b);
+                            ctx.moveTo(c - b, e); ctx.lineTo(c, e); ctx.lineTo(c, e + b);
+                        }
+                        ctx.stroke();
+                    }
+                }
+
+                MouseArea {
+                    id: termubFullscreenMouse
+                    anchors.fill: parent
+                    hoverEnabled: false
+                    preventStealing: true
+                    onClicked: root.termubToggleFullscreen()
+                }
             }
         }
     }

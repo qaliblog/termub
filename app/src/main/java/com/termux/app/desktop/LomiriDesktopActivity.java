@@ -14,12 +14,11 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.graphics.Point;
+import android.os.Build;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.SparseIntArray;
 import android.util.TypedValue;
-import android.view.Display;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -27,7 +26,10 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 
+import androidx.core.graphics.Insets;
+import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import com.termux.shared.termux.shell.command.runner.terminal.TermuxSession;
@@ -52,13 +54,17 @@ import com.termux.shared.termux.settings.preferences.TermuxAppSharedPreferences;
 
 import org.json.JSONException;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -91,6 +97,9 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     private static final String STATE_SIDEBAR_VISIBLE = "termub_sidebar_visible";
     /** Shared-runtime control file watched by the guest (1 = visible, 0 = hidden). */
     private static final String SIDEBAR_STATE_FILE = "sidebar-visible";
+    /** Guest top-bar controls: guest writes desired actions, host publishes authoritative state. */
+    private static final String TOPBAR_STATE_FILE = "topbar-state.ini";
+    private static final String TOPBAR_ACTION_FILE = "topbar-action.ini";
 
     /**
      * Longest edge of the guest desktop output, in pixels.
@@ -185,6 +194,12 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     private static final String DESKTOP_PREFS = "termub-desktop";
     private static final String PREF_GEOMETRY_WIDTH = "geometry_width";
     private static final String PREF_GEOMETRY_HEIGHT = "geometry_height";
+    /** Immersive fullscreen preference; enabled by default on a fresh install. */
+    private static final String PREF_FULLSCREEN = "fullscreen_mode";
+    /** Helper navbar visibility preference; default matches the historical always-visible bar. */
+    private static final String PREF_HELPER_NAVBAR_VISIBLE = "helper_navbar_visible";
+    private static final String STATE_FULLSCREEN = "termub_fullscreen";
+    private static final String STATE_HELPER_NAVBAR_VISIBLE = "termub_helper_navbar_visible";
 
     /**
      * How long a surface size has to hold before a session is started (or restarted) for it.
@@ -219,6 +234,17 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     private ExtraKeysView mExtraKeysView;
     private View mKeyboardContainer;
     private boolean mSoftKeyboardVisible;
+    /** Inner content (helper navbar + surface + mini-keyboard); receives system-bar/IME insets. */
+    private View mContentRoot;
+    /** Existing top helper strip carrying the sidebar button and Terminal escape hatch. */
+    private View mHelperNavbar;
+    /** Latest window insets, kept so the selected fullscreen state can be reapplied. */
+    @Nullable
+    private WindowInsetsCompat mLastInsets;
+    /** True while the Android status bar is hidden for immersive desktop mode. */
+    private boolean mFullscreenMode;
+    /** True while the existing helper navbar strip is shown. */
+    private boolean mHelperNavbarVisible;
 
     /** Shared clipboard bridge with the guest (event-driven AF_UNIX socket). */
     private DesktopClipboardBridge mClipboardBridge;
@@ -343,6 +369,19 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         mSidebarVisible = savedInstanceState != null
             && savedInstanceState.getBoolean(STATE_SIDEBAR_VISIBLE, false);
 
+        // Fullscreen is on by default on a fresh install. The helper navbar keeps its
+        // existing initial (visible) behavior, while later toggles are remembered.
+        SharedPreferences desktopPrefs = getSharedPreferences(DESKTOP_PREFS, Context.MODE_PRIVATE);
+        boolean defaultFullscreen = desktopPrefs.getBoolean(PREF_FULLSCREEN, true);
+        boolean defaultHelperNavbar = desktopPrefs.getBoolean(PREF_HELPER_NAVBAR_VISIBLE, true);
+        if (savedInstanceState != null) {
+            mFullscreenMode = savedInstanceState.getBoolean(STATE_FULLSCREEN, defaultFullscreen);
+            mHelperNavbarVisible = savedInstanceState.getBoolean(STATE_HELPER_NAVBAR_VISIBLE, defaultHelperNavbar);
+        } else {
+            mFullscreenMode = defaultFullscreen;
+            mHelperNavbarVisible = defaultHelperNavbar;
+        }
+
         mProperties = TermuxAppSharedProperties.getProperties();
         mProperties.loadTermuxPropertiesFromDisk();
 
@@ -353,8 +392,9 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             return;
         }
 
-        if (mProperties.isUsingFullScreen())
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        // Immersive mode is driven by WindowInsetsControllerCompat (see applySystemBars())
+        // rather than deprecated fullscreen window flags; the navigation bar is left alone.
+        configureEdgeToEdgeWindow();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         setContentView(R.layout.activity_lomiri_desktop);
@@ -436,17 +476,26 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             == Configuration.ORIENTATION_LANDSCAPE;
         setUpMiniKeyboard();
 
+        mContentRoot = findViewById(R.id.lomiri_desktop_content);
+        mHelperNavbar = findViewById(R.id.lomiri_desktop_top_bar);
+        updateHelperNavbarVisibility();
+
         // The minikeyboard is only shown while Android's IME is visible; when the keyboard
-        // closes it takes no permanent space from the desktop. adjustResize moves the root
-        // (desktop surface + minikeyboard) above the IME and shrinks the desktop viewport,
-        // and the View's insets report the IME as it opens, closes or changes height.
+        // closes it takes no permanent space from the desktop. Because the window draws
+        // edge-to-edge (setDecorFitsSystemWindows(false)), the system no longer pads the
+        // content automatically: this listener applies the status bar, cutout, navigation
+        // bar and IME insets to the inner content (helper navbar + surface + mini-keyboard)
+        // so the desktop shrinks above the keyboard and fits between the system bars when
+        // fullscreen is off, and expands into the top area when it is on.
         View root = findViewById(R.id.activity_termux_root_view);
         if (root != null) {
             root.setOnApplyWindowInsetsListener((v, insets) -> {
-                boolean imeVisible = WindowInsetsCompat.toWindowInsetsCompat(insets)
-                    .isVisible(WindowInsetsCompat.Type.ime());
+                WindowInsetsCompat compat = WindowInsetsCompat.toWindowInsetsCompat(insets);
+                mLastInsets = compat;
+                boolean imeVisible = compat.isVisible(WindowInsetsCompat.Type.ime());
                 setMiniKeyboardImeVisible(imeVisible);
-                return v.onApplyWindowInsets(insets);
+                applyContentInsets(compat);
+                return WindowInsetsCompat.CONSUMED.toWindowInsets();
             });
         }
 
@@ -479,6 +528,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             updateSidebarButton();
         }
         writeSidebarState();
+        publishTopbarState();
 
         Intent serviceIntent = new Intent(this, TermuxService.class);
         startService(serviceIntent);
@@ -643,31 +693,48 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
      * {@link LomiriDesktopView}), so merely opening an app from its icon never pops the keyboard.
      */
     @Nullable
-    private FileObserver mTextInputObserver;
+    private FileObserver mRuntimeObserver;
+    private final Runnable mTopbarActionRunnable = this::handleTopbarActionFile;
 
-    private void startTextInputObserver() {
-        if (mTextInputObserver != null) return;
+    private void startRuntimeObserver() {
+        if (mRuntimeObserver != null) return;
         File runtimeDir = LomiriDesktopDisplay.runtimeDir(getFilesDir());
         if (!runtimeDir.isDirectory()) return;
-        mTextInputObserver = new FileObserver(runtimeDir.getAbsolutePath(),
+        // Ignore a stale action from a previous run; the guest only writes new
+        // top-bar actions while this activity is in the foreground.
+        File staleAction = new File(runtimeDir, TOPBAR_ACTION_FILE);
+        if (staleAction.exists() && !staleAction.delete()) {
+            Log.w(LOG_TAG, "Could not clear stale topbar action file " + staleAction);
+        }
+        mRuntimeObserver = new FileObserver(runtimeDir.getAbsolutePath(),
             FileObserver.CREATE | FileObserver.MODIFY
                 | FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO) {
             @Override
             public void onEvent(int event, @Nullable String path) {
-                if (path != null && !"text-input".equals(path)) return;
-                runOnUiThread(() -> {
-                    if (mDisplay != null && !mDisplay.isTextInputActive()) hideSoftKeyboard();
-                });
+                if (path == null || "text-input".equals(path)) {
+                    runOnUiThread(() -> {
+                        if (mDisplay != null && !mDisplay.isTextInputActive()) hideSoftKeyboard();
+                    });
+                    return;
+                }
+                if (TOPBAR_ACTION_FILE.equals(path)) {
+                    runOnUiThread(() -> {
+                        if (mRuntimeObserver == null) return;
+                        mSurfaceHandler.removeCallbacks(mTopbarActionRunnable);
+                        mSurfaceHandler.postDelayed(mTopbarActionRunnable, 50L);
+                    });
+                }
             }
         };
-        mTextInputObserver.startWatching();
+        mRuntimeObserver.startWatching();
     }
 
-    private void stopTextInputObserver() {
-        if (mTextInputObserver != null) {
-            mTextInputObserver.stopWatching();
-            mTextInputObserver = null;
+    private void stopRuntimeObserver() {
+        if (mRuntimeObserver != null) {
+            mRuntimeObserver.stopWatching();
+            mRuntimeObserver = null;
         }
+        mSurfaceHandler.removeCallbacks(mTopbarActionRunnable);
     }
 
     /** Toggle the guest launcher/sidebar and publish the state to the running desktop. */
@@ -720,16 +787,206 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         }
     }
 
+    /** Draw edge-to-edge (behind system bars and into the cutout area) and set transient bar behavior. */
+    private void configureEdgeToEdgeWindow() {
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        WindowManager.LayoutParams attrs = getWindow().getAttributes();
+        if (Build.VERSION.SDK_INT >= 30) {
+            attrs.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        } else if (Build.VERSION.SDK_INT >= 28) {
+            attrs.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        getWindow().setAttributes(attrs);
+        WindowInsetsControllerCompat controller =
+            WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        controller.setSystemBarsBehavior(
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+    }
+
+    /** Apply the chosen immersive state to the Android status bar, never the navigation bar. */
+    private void applySystemBars() {
+        if (getWindow() == null) return;
+        WindowInsetsControllerCompat controller =
+            WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        controller.setSystemBarsBehavior(
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        if (mFullscreenMode) {
+            controller.hide(WindowInsetsCompat.Type.statusBars());
+        } else {
+            controller.show(WindowInsetsCompat.Type.statusBars());
+        }
+    }
+
+    /** Apply the host fullscreen preference (idempotent; also persisted for recreation). */
+    private void setFullscreenMode(boolean enabled) {
+        if (mFullscreenMode == enabled) return;
+        mFullscreenMode = enabled;
+        getSharedPreferences(DESKTOP_PREFS, MODE_PRIVATE).edit()
+            .putBoolean(PREF_FULLSCREEN, mFullscreenMode).apply();
+        applySystemBars();
+        if (mLastInsets != null) applyContentInsets(mLastInsets);
+        publishTopbarState();
+        Log.i(LOG_TAG, "Fullscreen " + (mFullscreenMode ? "enabled" : "disabled"));
+    }
+
+    /** Apply the helper-navbar visibility preference (idempotent). */
+    private void setHelperNavbarVisible(boolean visible) {
+        if (mHelperNavbarVisible == visible) return;
+        mHelperNavbarVisible = visible;
+        getSharedPreferences(DESKTOP_PREFS, MODE_PRIVATE).edit()
+            .putBoolean(PREF_HELPER_NAVBAR_VISIBLE, mHelperNavbarVisible).apply();
+        updateHelperNavbarVisibility();
+        publishTopbarState();
+        Log.i(LOG_TAG, "Helper navbar toggled " + (mHelperNavbarVisible ? "visible" : "hidden"));
+    }
+
+    private void updateHelperNavbarVisibility() {
+        if (mHelperNavbar != null) {
+            mHelperNavbar.setVisibility(mHelperNavbarVisible ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    /**
+     * Publish the host-owned toggles to the guest top bar at /run/termub/topbar-state.ini.
+     * Written atomically (temp + rename) because the guest QML polls and syncs the file.
+     */
+    private void publishTopbarState() {
+        String content = "[state]\n"
+            + "fullscreen=" + (mFullscreenMode ? "true" : "false") + "\n"
+            + "helper_navbar=" + (mHelperNavbarVisible ? "true" : "false") + "\n";
+        writeRuntimeFile(TOPBAR_STATE_FILE, content);
+    }
+
+    /** Apply a desired-state action written by the guest top bar; idempotent for quick taps. */
+    private void handleTopbarActionFile() {
+        File runtimeDir = LomiriDesktopDisplay.runtimeDir(getFilesDir());
+        File actionFile = new File(runtimeDir, TOPBAR_ACTION_FILE);
+        if (!actionFile.isFile()) return;
+        Boolean[] actions = readTopbarActions(actionFile);
+        if (!actionFile.delete()) {
+            Log.w(LOG_TAG, "Could not remove processed topbar action file " + actionFile);
+        }
+        if (actions[0] != null) setFullscreenMode(actions[0]);
+        if (actions[1] != null) setHelperNavbarVisible(actions[1]);
+        // Re-publish even for an unchanged/no-op action so a guest that missed an
+        // update converges on the authoritative state.
+        publishTopbarState();
+    }
+
+    @Nullable
+    private static Boolean[] readTopbarActions(File file) {
+        Boolean fullscreen = null;
+        Boolean helperNavbar = null;
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                new FileInputStream(file), StandardCharsets.UTF_8))) {
+            String section = "";
+            String line;
+            while ((line = reader.readLine()) != null) {
+                line = line.trim();
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue;
+                if (line.startsWith("[") && line.endsWith("]")) {
+                    section = line.substring(1, line.length() - 1).trim();
+                    continue;
+                }
+                if (!"action".equalsIgnoreCase(section)) continue;
+                int eq = line.indexOf('=');
+                if (eq <= 0) continue;
+                String key = line.substring(0, eq).trim().toLowerCase(Locale.US);
+                String value = line.substring(eq + 1).trim();
+                if (value.length() >= 2 && ((value.startsWith("\"") && value.endsWith("\""))
+                        || (value.startsWith("'") && value.endsWith("'")))) {
+                    value = value.substring(1, value.length() - 1);
+                }
+                if ("fullscreen".equals(key)) {
+                    fullscreen = parseIniBoolean(value);
+                } else if ("helper_navbar".equals(key)) {
+                    helperNavbar = parseIniBoolean(value);
+                }
+            }
+        } catch (IOException e) {
+            Log.w(LOG_TAG, "Could not read topbar action file", e);
+        }
+        return new Boolean[] { fullscreen, helperNavbar };
+    }
+
+    @Nullable
+    private static Boolean parseIniBoolean(String raw) {
+        if (raw == null) return null;
+        String value = raw.trim().toLowerCase(Locale.US);
+        if ("true".equals(value) || "1".equals(value) || "yes".equals(value) || "on".equals(value)) {
+            return Boolean.TRUE;
+        }
+        if ("false".equals(value) || "0".equals(value) || "no".equals(value) || "off".equals(value)) {
+            return Boolean.FALSE;
+        }
+        return null;
+    }
+
+    private void writeRuntimeFile(String name, String content) {
+        File runtimeDir = LomiriDesktopDisplay.runtimeDir(getFilesDir());
+        if (!runtimeDir.isDirectory() && !runtimeDir.mkdirs()) {
+            Log.w(LOG_TAG, "Cannot create desktop runtime directory " + runtimeDir);
+            return;
+        }
+        File tmp = new File(runtimeDir, name + ".tmp");
+        File dst = new File(runtimeDir, name);
+        byte[] value = content.getBytes(StandardCharsets.UTF_8);
+        try {
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(value);
+                out.flush();
+            }
+            if (!tmp.renameTo(dst)) {
+                if (dst.exists() && !dst.delete()) {
+                    Log.w(LOG_TAG, "Could not replace runtime file " + dst);
+                }
+                if (!tmp.renameTo(dst)) {
+                    Log.w(LOG_TAG, "Could not publish runtime file " + dst);
+                }
+            }
+        } catch (IOException e) {
+            Log.w(LOG_TAG, "Could not write runtime file " + name, e);
+        }
+    }
+
+    /**
+     * Apply system-bar, cutout and IME insets to the inner content. The root stays edge-to-edge;
+     * the desktop surface and helper navbar stay out of the navigation bar/cutout sides, expand
+     * into the status-bar strip when fullscreen is on, and shrink above the IME when the keyboard
+     * is visible.
+     */
+    private void applyContentInsets(WindowInsetsCompat insets) {
+        if (mContentRoot == null || insets == null) return;
+        Insets nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars());
+        Insets cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout());
+        Insets status = insets.getInsets(WindowInsetsCompat.Type.statusBars());
+        Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+        int top = mFullscreenMode ? 0 : Math.max(status.top, cutout.top);
+        int left = Math.max(nav.left, cutout.left);
+        int right = Math.max(nav.right, cutout.right);
+        int bottom = Math.max(Math.max(nav.bottom, cutout.bottom), ime.bottom);
+        if (mContentRoot.getPaddingLeft() != left || mContentRoot.getPaddingTop() != top
+                || mContentRoot.getPaddingRight() != right || mContentRoot.getPaddingBottom() != bottom) {
+            mContentRoot.setPadding(left, top, right, bottom);
+        }
+    }
+
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putBoolean(STATE_SIDEBAR_VISIBLE, mSidebarVisible);
+        outState.putBoolean(STATE_FULLSCREEN, mFullscreenMode);
+        outState.putBoolean(STATE_HELPER_NAVBAR_VISIBLE, mHelperNavbarVisible);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        startTextInputObserver();
+        startRuntimeObserver();
+        applySystemBars();
+        publishTopbarState();
         // Android's clipboard is only readable while the app is foreground (Android 10+).
         // Sync on resume and listen for changes only while resumed; no background polling.
         mClipboardResumed = true;
@@ -749,6 +1006,12 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            // Re-assert the selected immersive state when the window gains focus (returning
+            // from background or another activity). Transient system-bar reveals do not
+            // cause a focus change, so this does not fight the swipe-to-reveal gesture.
+            applySystemBars();
+        }
         // onResume() frequently runs before this window has focus, and Android refuses
         // clipboard reads until the app actually has focus. Retry once focus arrives.
         if (hasFocus && mClipboardResumed) {
@@ -758,7 +1021,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
     @Override
     protected void onPause() {
-        stopTextInputObserver();
+        stopRuntimeObserver();
         mClipboardResumed = false;
         if (mClipboardManager != null && mClipboardListenerRegistered) {
             mClipboardManager.removePrimaryClipChangedListener(mClipboardListener);
@@ -1534,7 +1797,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
     @Override
     protected void onDestroy() {
-        stopTextInputObserver();
+        stopRuntimeObserver();
         if (mClipboardManager != null && mClipboardListenerRegistered) {
             mClipboardManager.removePrimaryClipChangedListener(mClipboardListener);
             mClipboardListenerRegistered = false;
@@ -1762,6 +2025,9 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             mLandscape = landscape;
             setUpMiniKeyboard();
         }
+        // Rotation can reset system-bar appearance; reapply the selected state. The new
+        // cutout/IME insets are applied by the root insets listener when the layout settles.
+        applySystemBars();
         scheduleSurfaceCheck();
     }
 }

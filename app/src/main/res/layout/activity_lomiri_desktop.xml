@@ -2,27 +2,34 @@
 <!--
   LomiriDesktopActivity layout.
 
-  Top bar: a slim strip above the desktop. It gives the desktop a margin at the top
-        and carries the controls that would otherwise be painted over the guest's own
-        panel (the clock/indicators the Lomiri shell draws along the top edge of the
-        desktop). The Terminal escape hatch sits at its right end.
-  Middle: the Lomiri desktop surface (rendered from the Mir compositor running
-        inside the Ubuntu 26.04 LTS guest; see docs/lomiri-desktop-architecture.md).
-        Its size is the size the guest renders at, so the desktop fills it exactly.
-  Bottom: the existing Termux mini-keyboard, reused verbatim through
-        @layout/view_terminal_toolbar_extra_keys and pinned to the bottom of the
-        screen. The keyboard widget and its layout are intentionally NOT changed.
+  The root is an edge-to-edge FrameLayout so the application can draw behind the
+  Android system bars (immersive fullscreen). The inner vertical LinearLayout
+  holds the existing chrome: the helper navbar strip (sidebar button + Terminal
+  escape hatch), the Lomiri desktop surface, and the existing Termux mini-keyboard.
+  Insets are applied to the inner content in code so the surface can expand into
+  the status-bar area when fullscreen is active. The fullscreen and helper-navbar
+  toggles live inside the guest Lomiri top bar (see Panel.qml), not as Android
+  overlay controls.
 -->
-<com.termux.app.terminal.TermuxActivityRootView
+<FrameLayout
     xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/activity_termux_root_view"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/black"
-    android:orientation="vertical"
-    android:fitsSystemWindows="true"
-    tools:ignore="UnusedAttribute">        <FrameLayout
+    android:background="@color/black">
+
+    <LinearLayout
+        android:id="@+id/lomiri_desktop_content"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@color/black"
+        android:orientation="vertical">
+
+        <!-- Helper navbar: the existing slim strip above the desktop. It carries the
+             guest sidebar toggle on the left and the Terminal escape hatch on the
+             right. It can be hidden as a whole from the guest top-bar button; hiding
+             it returns its height to the desktop. -->
+        <FrameLayout
             android:id="@+id/lomiri_desktop_top_bar"
             android:layout_width="match_parent"
             android:layout_height="20dp"
@@ -30,9 +37,6 @@
             android:paddingTop="0dp"
             android:paddingBottom="0dp">
 
-            <!-- Top-left sidebar toggle: shows/hides the guest Lomiri launcher
-                 on the left and lets the workspace reclaim its width. Kept compact
-                 and opposite the Terminal button so it never covers the desktop. -->
             <ImageButton
                 android:id="@+id/lomiri_desktop_sidebar_button"
                 android:layout_width="44dp"
@@ -47,10 +51,6 @@
                 android:src="@drawable/ic_termub_sidebar"
                 android:tint="@android:color/white" />
 
-            <!-- Discreet escape hatch back to the classic terminal UI (keeps the original
-                 TermUB functionality reachable from the desktop). It lives in the bar
-                 rather than floating over the desktop, so it never covers the shell's panel
-                 or a window's title bar. -->
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/lomiri_desktop_terminal_button"
                 style="@style/Widget.MaterialComponents.Button.TextButton"
@@ -75,36 +75,39 @@
 
         </FrameLayout>
 
-    <FrameLayout
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1">
-
-        <com.termux.app.desktop.LomiriDesktopView
-            android:id="@+id/lomiri_desktop_surface"
+        <FrameLayout
             android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:background="@color/black" />
+            android:layout_height="0dp"
+            android:layout_weight="1">
 
-    </FrameLayout>
+            <com.termux.app.desktop.LomiriDesktopView
+                android:id="@+id/lomiri_desktop_surface"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:background="@color/black" />
 
-    <!-- The mini-keyboard container: fixed height is set in code (rows * toolbar height),
-         exactly like TermuxActivity does for the terminal toolbar. -->
-    <FrameLayout
-        android:id="@+id/lomiri_desktop_keyboard_container"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:background="@color/black">
+        </FrameLayout>
 
-        <!-- Reused unchanged: the mini-keyboard layout and ExtraKeysView widget. -->
-        <include layout="@layout/view_terminal_toolbar_extra_keys" />
+        <!-- The mini-keyboard container: fixed height is set in code (rows * toolbar height),
+             exactly like TermuxActivity does for the terminal toolbar. -->
+        <FrameLayout
+            android:id="@+id/lomiri_desktop_keyboard_container"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@color/black">
 
-    </FrameLayout>
+            <!-- Reused unchanged: the mini-keyboard layout and ExtraKeysView widget. -->
+            <include layout="@layout/view_terminal_toolbar_extra_keys" />
 
-    <View
-        android:id="@+id/lomiri_desktop_bottom_space_view"
-        android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:background="@android:color/transparent" />
+        </FrameLayout>
 
-</com.termux.app.terminal.TermuxActivityRootView>
+        <View
+            android:id="@+id/lomiri_desktop_bottom_space_view"
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="@android:color/transparent" />
+
+    </LinearLayout>
+
+
+</FrameLayout>
