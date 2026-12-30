@@ -17,6 +17,7 @@ import android.os.SystemClock;
 import android.graphics.Point;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.util.SparseIntArray;
 import android.util.TypedValue;
 import android.view.Display;
 import android.view.KeyEvent;
@@ -43,6 +44,7 @@ import com.termux.shared.termux.TermuxConstants;
 import com.termux.shared.termux.extrakeys.ExtraKeysConstants;
 import com.termux.shared.termux.extrakeys.ExtraKeysInfo;
 import com.termux.shared.termux.extrakeys.ExtraKeysView;
+import com.termux.shared.termux.extrakeys.SpecialButton;
 import com.termux.shared.termux.settings.properties.TermuxAppSharedProperties;
 import com.termux.shared.termux.settings.properties.TermuxPropertyConstants;
 import com.termux.shared.termux.settings.preferences.TermuxAppSharedPreferences;
@@ -377,6 +379,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
         mDesktopSurface = findViewById(R.id.lomiri_desktop_surface);
         mDesktopSurface.setDisplay(mDisplay);
+        mDesktopSurface.setExtraKeyModifierReader(this::readExtraKeyModifier);
         // The guest publishes whether the focused application has an active text input
         // (terminal, text field). Show the Android soft keyboard only then; hiding it when
         // focus moves to the wallpaper, launcher, an icon or a non-text control keeps it from
@@ -437,6 +440,13 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
                 mHasPendingDesktopClipboardText = true;
             }
         });
+        // A restarted guest helper starts with no selection: re-sync Android's current
+        // clipboard to it (when resumed now, or on the next resume) instead of leaving the
+        // desktop clipboard empty until Android's clipboard changes again.
+        mClipboardBridge.setOnClientConnected(() -> {
+            mHasLastAndroidClipboardText = false;
+            if (mClipboardResumed) syncAndroidClipboardToDesktop(false);
+        });
         mClipboardBridge.start();
 
         findViewById(R.id.lomiri_desktop_terminal_button).setOnClickListener(v -> openTerminal());
@@ -485,15 +495,16 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
             @Override
             public void onPasteFromClipboard() {
-                android.content.ClipboardManager clipboard =
-                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                if (clipboard != null && clipboard.hasPrimaryClip()) {
-                    CharSequence text = clipboard.getPrimaryClip().getItemAt(0).coerceToText(LomiriDesktopActivity.this);
-                    if (text != null)
-                        for (int i = 0; i < text.length(); i++) mDisplay.sendText(text.charAt(i));
+                // Paste through the guest's own Ctrl+V so the application reads the
+                // synchronized Wayland selection (Unicode, multiline, large text) instead
+                // of injecting characters that an app may treat as typing.
+                int evdev = DesktopKeyMap.toEvdev(KeyEvent.KEYCODE_V);
+                if (evdev > 0) {
+                    mDisplay.sendKey(true, evdev, LomiriDesktopExtraKeys.MOD_CTRL);
+                    mDisplay.sendKey(false, evdev, LomiriDesktopExtraKeys.MOD_CTRL);
                 }
             }
-        });
+        }, this::readExtraKeyModifier);
 
         mExtraKeysView.setExtraKeysViewClient(client);
         mExtraKeysView.setButtonTextAllCaps(mProperties.shouldExtraKeysTextBeAllCaps());
@@ -556,6 +567,8 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             mHasLastAndroidClipboardText = true;
             return;
         }
+        boolean hadLast = mHasLastAndroidClipboardText;
+        String previousLast = mLastAndroidClipboardText;
         mLastAndroidClipboardText = safe;
         mHasLastAndroidClipboardText = true;
         try {
@@ -563,6 +576,11 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             Log.i(LOG_TAG, "Desktop clipboard applied to Android ("
                 + safe.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + " bytes)");
         } catch (Exception e) {
+            // Android rejected the value (for example TransactionTooLargeException above
+            // the ClipboardManager binder limit). The clipboard still holds the previous
+            // text, so restore the cache to match it instead of suppressing the next sync.
+            mHasLastAndroidClipboardText = hadLast;
+            mLastAndroidClipboardText = previousLast;
             Log.w(LOG_TAG, "Could not update Android clipboard", e);
         }
     }
@@ -641,6 +659,16 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
             applyDesktopClipboardToAndroid(pending);
         }
         syncAndroidClipboardToDesktop(false);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        // onResume() frequently runs before this window has focus, and Android refuses
+        // clipboard reads until the app actually has focus. Retry once focus arrives.
+        if (hasFocus && mClipboardResumed) {
+            syncAndroidClipboardToDesktop(false);
+        }
     }
 
     @Override
@@ -1342,14 +1370,50 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
                     && !DesktopKeyMap.isModifierKey(keyCode)) {
                 int evdev = DesktopKeyMap.toEvdev(keyCode);
                 if (evdev > 0) {
-                    int mods = DesktopKeyMap.modifiersFromMetaState(event.getMetaState());
-                    if (DesktopKeyMap.needsShift(keyCode)) mods |= DesktopKeyMap.MOD_SHIFT;
+                    int eventMods = DesktopKeyMap.modifiersFromMetaState(event.getMetaState());
+                    if (DesktopKeyMap.needsShift(keyCode)) eventMods |= DesktopKeyMap.MOD_SHIFT;
+                    int mods;
+                    if (action == KeyEvent.ACTION_DOWN) {
+                        mods = combineExtraKeyModifiers(eventMods);
+                        // The mini-keyboard modifiers are consumed on key-down; remember the
+                        // effective set so the matching key-up releases the same modifiers
+                        // instead of leaving them stuck in the guest.
+                        mPendingKeyMods.put(keyCode, mods);
+                    } else {
+                        int pending = mPendingKeyMods.get(keyCode, -1);
+                        if (pending >= 0) mPendingKeyMods.delete(keyCode);
+                        mods = pending >= 0 ? pending : eventMods;
+                    }
                     mDisplay.sendKey(action == KeyEvent.ACTION_DOWN, evdev, mods);
                     return true;
                 }
             }
         }
         return super.dispatchKeyEvent(event);
+    }
+
+    /** Effective modifiers used for each key currently held down (see dispatchKeyEvent). */
+    private final SparseIntArray mPendingKeyMods = new SparseIntArray();
+
+    /** Read and consume a toggled mini-keyboard special button (one-shot unless locked). */
+    private boolean readExtraKeyModifier(SpecialButton button) {
+        if (mExtraKeysView == null) return false;
+        Boolean state = mExtraKeysView.readSpecialButton(button, true);
+        return state != null && state;
+    }
+
+    /** Add pending mini-keyboard modifiers not already present in the key event's own state. */
+    private int combineExtraKeyModifiers(int mods) {
+        if ((mods & DesktopKeyMap.MOD_CTRL) == 0 && readExtraKeyModifier(SpecialButton.CTRL)) {
+            mods |= DesktopKeyMap.MOD_CTRL;
+        }
+        if ((mods & DesktopKeyMap.MOD_ALT) == 0 && readExtraKeyModifier(SpecialButton.ALT)) {
+            mods |= DesktopKeyMap.MOD_ALT;
+        }
+        if ((mods & DesktopKeyMap.MOD_SHIFT) == 0 && readExtraKeyModifier(SpecialButton.SHIFT)) {
+            mods |= DesktopKeyMap.MOD_SHIFT;
+        }
+        return mods;
     }
 
     @Override

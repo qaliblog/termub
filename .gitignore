@@ -7,6 +7,7 @@ build/
 release/
 *.apk
 *.so
+!termub-assets/prebuilt/desktop-overlay/termub-clipboard-shim.so
 .externalNativeBuild
 .cxx
 *.zip

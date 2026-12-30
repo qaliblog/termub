@@ -128,7 +128,7 @@ if [ -d "${DESKTOP_OVERLAY_DIR}" ]; then
              OrientedShell.qml Launcher.qml Stage.qml Panel.qml terminal.ubports.conf \
              libqmltermwidget.so \
              server-virtual.so.23 graphics-wayland.so.23 termub-input-state \
-             termub-clipboard; do
+             termub-clipboard termub-clipboard-shim.so; do
     if [ -f "${DESKTOP_OVERLAY_DIR}/${_ov}" ]; then
       cp "${DESKTOP_OVERLAY_DIR}/${_ov}" "${STAGE_DIR}/"
     fi
@@ -819,6 +819,9 @@ if [ -f /bridge/termub-input-state ]; then
 fi
 if [ -f /bridge/termub-clipboard ]; then
   install -m 0755 /bridge/termub-clipboard /rootfs/usr/local/bin/termub-clipboard
+fi
+if [ -f /bridge/termub-clipboard-shim.so ]; then
+  install -m 0755 /bridge/termub-clipboard-shim.so /rootfs/usr/local/lib/termub-clipboard-shim.so
 fi
 if [ -f /bridge/termub-udev-input-shim.so ]; then
   install -m 0755 /bridge/termub-udev-input-shim.so /rootfs/usr/local/lib/termub-udev-input-shim.so

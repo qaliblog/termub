@@ -6,6 +6,7 @@ import android.view.View;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
 import com.google.android.material.button.MaterialButton;
 import com.termux.shared.termux.extrakeys.ExtraKeyButton;
@@ -34,6 +35,15 @@ public final class LomiriDesktopExtraKeys implements ExtraKeysView.IExtraKeysVie
         void onPasteFromClipboard();
     }
 
+    /**
+     * Reads (and consumes, for one-shot modifiers) the active state of a mini-keyboard
+     * special button. Supplied by the host Activity from its {@link ExtraKeysView} so a
+     * toggled CTRL/ALT/SHIFT applies to the keys pressed next, exactly like the terminal.
+     */
+    public interface ModifierReader {
+        boolean read(SpecialButton button);
+    }
+
     // Modifier bits shared with termub-mir-bridge.c.
     public static final int MOD_CTRL = 1;
     public static final int MOD_ALT = 2;
@@ -41,10 +51,22 @@ public final class LomiriDesktopExtraKeys implements ExtraKeysView.IExtraKeysVie
 
     private final LomiriDesktopDisplay mDisplay;
     private final SpecialKeyHandler mSpecialKeyHandler;
+    @Nullable
+    private final ModifierReader mModifierReader;
 
     public LomiriDesktopExtraKeys(LomiriDesktopDisplay display, SpecialKeyHandler specialKeyHandler) {
+        this(display, specialKeyHandler, null);
+    }
+
+    public LomiriDesktopExtraKeys(LomiriDesktopDisplay display, SpecialKeyHandler specialKeyHandler,
+                                  @Nullable ModifierReader modifierReader) {
         mDisplay = display;
         mSpecialKeyHandler = specialKeyHandler;
+        mModifierReader = modifierReader;
+    }
+
+    private boolean readModifier(SpecialButton button) {
+        return mModifierReader != null && mModifierReader.read(button);
     }
 
     @Override
@@ -81,10 +103,15 @@ public final class LomiriDesktopExtraKeys implements ExtraKeysView.IExtraKeysVie
             return;
         }
 
+        // Explicit macro modifiers win; otherwise consume a toggled mini-keyboard modifier
+        // (one-shot unless long-press locked), mirroring TerminalView's handling.
+        boolean effectiveCtrl = ctrlDown || readModifier(SpecialButton.CTRL);
+        boolean effectiveAlt = altDown || readModifier(SpecialButton.ALT);
+        boolean effectiveShift = shiftDown || readModifier(SpecialButton.SHIFT);
         int modifiers = 0;
-        if (ctrlDown) modifiers |= MOD_CTRL;
-        if (altDown) modifiers |= MOD_ALT;
-        if (shiftDown) modifiers |= MOD_SHIFT;
+        if (effectiveCtrl) modifiers |= MOD_CTRL;
+        if (effectiveAlt) modifiers |= MOD_ALT;
+        if (effectiveShift) modifiers |= MOD_SHIFT;
 
         Integer androidKeyCode = PRIMARY_KEY_CODES_FOR_STRINGS.get(key);
         if (androidKeyCode != null) {
@@ -96,12 +123,29 @@ public final class LomiriDesktopExtraKeys implements ExtraKeysView.IExtraKeysVie
             }
         }
 
-        // Not a special key: send the literal characters as text.
+        // Not a special key: send the literal characters. With a pending modifier (or a
+        // character that needs Shift) send a real key event so Ctrl+A/C/V and uppercase
+        // work in the guest; otherwise inject the character as text.
         if (key == null || key.isEmpty()) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            key.codePoints().forEach(mDisplay::sendText);
+            int[] cps = key.codePoints().toArray();
+            for (int cp : cps) sendLiteral(cp, modifiers);
         } else {
-            for (char c : key.toCharArray()) mDisplay.sendText(c);
+            for (int i = 0; i < key.length(); i++) sendLiteral(key.charAt(i), modifiers);
+        }
+    }
+
+    private void sendLiteral(int codePoint, int modifiers) {
+        int keyCode = DesktopKeyMap.keyCodeForChar(codePoint);
+        int evdev = keyCode > 0 ? DesktopKeyMap.toEvdev(keyCode) : -1;
+        boolean shift = DesktopKeyMap.charNeedsShift(codePoint)
+            || DesktopKeyMap.needsShift(keyCode);
+        if (evdev > 0 && (modifiers != 0 || shift)) {
+            int mods = modifiers | (shift ? MOD_SHIFT : 0);
+            mDisplay.sendKey(true, evdev, mods);
+            mDisplay.sendKey(false, evdev, mods);
+        } else {
+            mDisplay.sendText(codePoint);
         }
     }
 

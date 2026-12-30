@@ -92,6 +92,10 @@
 #define MOD_ALT 2
 #define MOD_SHIFT 4
 
+/* Number of spare XKB keycodes added to the virtual keyboard keymap for on-demand
+   Unicode symbols (Persian, emoji, ...). ASCII uses the base layout's own keys. */
+#define UNICODE_SLOT_COUNT 32
+
 /* Linux input (evdev) codes used for modifier key injection. */
 #define KEY_LEFTCTRL 29
 #define KEY_LEFTALT 56
@@ -203,6 +207,19 @@ struct bridge {
        character sits on the shifted level. Built once when the keymap is installed. */
     uint32_t text_keycode[128];
     bool text_shift[128];
+
+    /* Unicode text injection. The installed keymap is extended with a pool of spare
+       keycodes; a slot is assigned a code point on demand and the keymap is re-uploaded
+       over the same virtual keyboard before the key is pressed. This keeps the base
+       layout intact while allowing any Unicode character to be injected. */
+    char *base_keymap;
+    size_t base_keymap_len;
+    uint32_t unicode_xkb_keycode[UNICODE_SLOT_COUNT];
+    uint32_t unicode_codepoint[UNICODE_SLOT_COUNT];
+    unsigned unicode_slot_count;
+    unsigned unicode_next_slot;
+    unsigned unicode_logged;
+    char unicode_prefix[3];
 
     /* How many input records were logged (the first few only), plus optional verbose flag. */
     unsigned logged_events;
@@ -497,18 +514,28 @@ static void inject_touch(struct bridge *b, int action, int32_t x, int32_t y, uin
         log_msg("input: flushing the injected event failed: %s", strerror(errno));
 }
 
+/* Assign a spare XKB keycode to a Unicode code point, re-upload the keymap if the
+   codepoint is not cached yet, and return the evdev scan code (0 on failure).
+   Implemented with the keymap installation code below. */
+static uint32_t unicode_keycode_for(struct bridge *b, uint32_t codepoint);
+
 static void inject_text(struct bridge *b, uint32_t codepoint) {
     /* Text injection uses the virtual keyboard: look the code point up in the keymap's
      * reverse table and press/release the corresponding evdev scan code, holding Shift for
-     * shifted symbols. Unknown code points (non-ASCII in the fixed xkb keymap) are dropped
-     * instead of pressing an unrelated key. */
+     * shifted symbols. Non-ASCII code points are assigned a spare keycode on demand. */
     if (!b->keyboard || codepoint == 0) return;
-    if (codepoint >= 128 || b->text_keycode[codepoint] == 0) {
-        log_msg("text: no keymap entry for U+%04X", codepoint);
-        return;
+    uint32_t code;
+    bool shift = false;
+    if (codepoint < 128 && b->text_keycode[codepoint] != 0) {
+        code = b->text_keycode[codepoint];
+        shift = b->text_shift[codepoint];
+    } else {
+        code = unicode_keycode_for(b, codepoint);
+        if (code == 0) {
+            log_msg("text: no keymap entry for U+%04X", codepoint);
+            return;
+        }
     }
-    uint32_t code = b->text_keycode[codepoint];
-    bool shift = b->text_shift[codepoint];
     if (shift) {
         inject_key(b, KEY_LEFTSHIFT, 1);
         b->mods_depressed |= b->mod_mask_shift;
@@ -1037,6 +1064,145 @@ static const struct wl_registry_listener registry_listener = {
 
 /* ------------------------------------------------------------------ virtual keyboard keymap */
 
+/* Find the '}' matching the '{' at open (the keymap text has no nested braces in
+   the section headers and key definitions are balanced). */
+static const char *find_matching_brace(const char *open) {
+    int depth = 0;
+    for (const char *p = open; *p; p++) {
+        if (*p == '{') depth++;
+        else if (*p == '}') {
+            depth--;
+            if (depth == 0) return p;
+        }
+    }
+    return NULL;
+}
+
+/* Upload keymap text to the compositor through a memfd. Reused both for the initial
+   keymap and for on-demand Unicode symbol updates on the existing virtual keyboard. */
+static bool upload_keymap_text(struct bridge *b, const char *text, size_t len) {
+    if (!b->vk_manager || !b->seat || !text || len == 0) return false;
+    int fd = memfd_create("termub-keymap", MFD_CLOEXEC);
+    if (fd < 0) {
+        log_msg("could not create keymap fd: %s", strerror(errno));
+        return false;
+    }
+    bool ok = false;
+    if (ftruncate(fd, (off_t)len) == 0) {
+        void *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m != MAP_FAILED) {
+            memcpy(m, text, len);
+            munmap(m, len);
+            if (!b->keyboard) {
+                b->keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(b->vk_manager, b->seat);
+            }
+            if (b->keyboard) {
+                zwp_virtual_keyboard_v1_keymap(b->keyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, (uint32_t)len);
+                ok = true;
+            }
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+/* Build the base keymap text with spare keycode definitions in xkb_keycodes and
+   symbols for the currently assigned Unicode slots in xkb_symbols. */
+static bool build_unicode_keymap(struct bridge *b, char **out_text, size_t *out_len) {
+    const char *base = b->base_keymap;
+    if (!base || b->unicode_slot_count == 0) return false;
+    const char *kc_sec = strstr(base, "xkb_keycodes");
+    const char *kc_open = kc_sec ? strchr(kc_sec, '{') : NULL;
+    const char *kc_close = kc_open ? find_matching_brace(kc_open) : NULL;
+    const char *sym_sec = kc_close ? strstr(kc_close, "xkb_symbols") : NULL;
+    const char *sym_open = sym_sec ? strchr(sym_sec, '{') : NULL;
+    const char *sym_close = sym_open ? find_matching_brace(sym_open) : NULL;
+    if (!kc_close || !sym_close) return false;
+
+    size_t kc_size = (size_t)b->unicode_slot_count * 48u + 1u;
+    size_t sym_size = (size_t)b->unicode_slot_count * 96u + 1u;
+    char *kc_ins = malloc(kc_size);
+    char *sym_ins = malloc(sym_size);
+    if (!kc_ins || !sym_ins) {
+        free(kc_ins);
+        free(sym_ins);
+        return false;
+    }
+    size_t kc_len = 0, sym_len = 0;
+    for (unsigned i = 0; i < b->unicode_slot_count; i++) {
+        kc_len += (size_t)snprintf(kc_ins + kc_len, kc_size - kc_len,
+            "\t<%s%02u> = %u;\n", b->unicode_prefix, i, b->unicode_xkb_keycode[i]);
+        uint32_t cp = b->unicode_codepoint[i];
+        if (cp != 0) {
+            sym_len += (size_t)snprintf(sym_ins + sym_len, sym_size - sym_len,
+                "\tkey <%s%02u> { type[Group1]=\"ONE_LEVEL\", [ U%04X ] };\n",
+                b->unicode_prefix, i, cp);
+        }
+    }
+    size_t kc_off = (size_t)(kc_close - base);
+    size_t sym_off = (size_t)(sym_close - base);
+    size_t total = b->base_keymap_len + kc_len + sym_len;
+    char *text = malloc(total + 1);
+    if (!text) {
+        free(kc_ins);
+        free(sym_ins);
+        return false;
+    }
+    char *p = text;
+    memcpy(p, base, kc_off); p += kc_off;
+    memcpy(p, kc_ins, kc_len); p += kc_len;
+    memcpy(p, base + kc_off, sym_off - kc_off); p += sym_off - kc_off;
+    memcpy(p, sym_ins, sym_len); p += sym_len;
+    size_t tail = b->base_keymap_len - sym_off;
+    memcpy(p, base + sym_off, tail); p += tail;
+    *p = '\0';
+    free(kc_ins);
+    free(sym_ins);
+    *out_text = text;
+    *out_len = total;
+    return true;
+}
+
+static bool upload_unicode_keymap(struct bridge *b) {
+    char *text = NULL;
+    size_t len = 0;
+    if (!build_unicode_keymap(b, &text, &len)) return false;
+    bool ok = upload_keymap_text(b, text, len + 1);
+    free(text);
+    return ok;
+}
+
+static uint32_t unicode_keycode_for(struct bridge *b, uint32_t codepoint) {
+    if (!b->base_keymap || b->unicode_slot_count == 0 || !b->keyboard) return 0;
+    for (unsigned i = 0; i < b->unicode_slot_count; i++) {
+        if (b->unicode_codepoint[i] == codepoint)
+            return b->unicode_xkb_keycode[i] - 8; /* Mir adds +8 back for XKB */
+    }
+    unsigned slot = b->unicode_slot_count;
+    for (unsigned i = 0; i < b->unicode_slot_count; i++) {
+        if (b->unicode_codepoint[i] == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == b->unicode_slot_count) {
+        slot = b->unicode_next_slot % b->unicode_slot_count;
+        b->unicode_next_slot = (slot + 1) % b->unicode_slot_count;
+    }
+    uint32_t old = b->unicode_codepoint[slot];
+    b->unicode_codepoint[slot] = codepoint;
+    if (!upload_unicode_keymap(b)) {
+        b->unicode_codepoint[slot] = old;
+        log_msg("text: could not extend keymap for U+%04X", codepoint);
+        return 0;
+    }
+    if (b->input_debug || b->unicode_logged < 12) {
+        b->unicode_logged++;
+        log_msg("text: assigned U+%04X to keycode %u", codepoint, b->unicode_xkb_keycode[slot]);
+    }
+    return b->unicode_xkb_keycode[slot] - 8;
+}
+
 static void install_keymap(struct bridge *b) {
     if (!b->vk_manager || !b->seat) return;
 
@@ -1082,21 +1248,82 @@ static void install_keymap(struct bridge *b) {
     unsigned text_entries = 0;
     for (unsigned i = 0; i < sizeof(b->text_keycode) / sizeof(b->text_keycode[0]); i++)
         if (b->text_keycode[i]) text_entries++;
-    log_msg("text keymap entries: %u printable ASCII code points", text_entries);
+
     char *str = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
-    size_t len = str ? strlen(str) + 1 : 0;
-    int fd = memfd_create("termub-keymap", MFD_CLOEXEC);
-    if (str && fd >= 0 && ftruncate(fd, (off_t)len) == 0) {
-        void *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (m != MAP_FAILED) {
-            memcpy(m, str, len);
-            munmap(m, len);
-            b->keyboard = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(b->vk_manager, b->seat);
-            zwp_virtual_keyboard_v1_keymap(b->keyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, (uint32_t)len);
+    if (!str) {
+        log_msg("could not serialize xkb keymap; keyboard injection unavailable");
+        xkb_keymap_unref(keymap);
+        xkb_context_unref(ctx);
+        return;
+    }
+    size_t base_len = strlen(str);
+    free(b->base_keymap);
+    b->base_keymap = str;
+    b->base_keymap_len = base_len;
+    b->unicode_slot_count = 0;
+    b->unicode_next_slot = 0;
+    b->unicode_logged = 0;
+    memset(b->unicode_xkb_keycode, 0, sizeof(b->unicode_xkb_keycode));
+    memset(b->unicode_codepoint, 0, sizeof(b->unicode_codepoint));
+    b->unicode_prefix[0] = 'T';
+    b->unicode_prefix[1] = 'U';
+    b->unicode_prefix[2] = '\0';
+
+    /* Reserve unused keycodes in the base keycode range. The default evdev keymap
+       defines 9..256, so a few dozen of its spare high keycodes can host symbols without
+       changing any physical key. */
+    const char *kc_sec = strstr(str, "xkb_keycodes");
+    const char *kc_open = kc_sec ? strchr(kc_sec, '{') : NULL;
+    const char *kc_close = kc_open ? find_matching_brace(kc_open) : NULL;
+    if (kc_close) {
+        static const char *prefixes[] = {"TU", "QU", "XU", "YU", "ZU"};
+        for (unsigned p = 0; p < sizeof(prefixes) / sizeof(prefixes[0]); p++) {
+            char probe[8];
+            snprintf(probe, sizeof(probe), "<%s00>", prefixes[p]);
+            if (!strstr(str, probe)) {
+                b->unicode_prefix[0] = prefixes[p][0];
+                b->unicode_prefix[1] = prefixes[p][1];
+                break;
+            }
+        }
+        bool used[2048] = {0};
+        for (const char *p = kc_open + 1; p < kc_close; p++) {
+            if (*p != '=') continue;
+            p++;
+            while (p < kc_close && (*p == ' ' || *p == '\t')) p++;
+            if (p < kc_close && *p >= '0' && *p <= '9') {
+                char *endp = NULL;
+                unsigned long v = strtoul(p, &endp, 10);
+                if (endp != p) {
+                    if (v < sizeof(used) / sizeof(used[0])) used[v] = true;
+                    p = endp - 1;
+                }
+            }
+        }
+        xkb_keycode_t limit = sizeof(used) / sizeof(used[0]);
+        if (max_kc >= limit) max_kc = limit - 1;
+        for (xkb_keycode_t kc = min_kc;
+             kc <= max_kc && b->unicode_slot_count < UNICODE_SLOT_COUNT; kc++) {
+            if (kc < 8 || used[kc]) continue;
+            b->unicode_xkb_keycode[b->unicode_slot_count++] = (uint32_t)kc;
         }
     }
-    if (fd >= 0) close(fd);
-    free(str);
+
+    bool uploaded = false;
+    if (b->unicode_slot_count > 0) {
+        uploaded = upload_unicode_keymap(b);
+        if (!uploaded) {
+            log_msg("WARNING: Unicode keymap extension failed; falling back to ASCII text");
+            b->unicode_slot_count = 0;
+        }
+    }
+    if (!uploaded) uploaded = upload_keymap_text(b, b->base_keymap, base_len + 1);
+    if (!uploaded)
+        log_msg("could not upload xkb keymap to the virtual keyboard");
+    else
+        log_msg("text keymap entries: %u printable ASCII code points, %u Unicode slots",
+                text_entries, b->unicode_slot_count);
+
     xkb_keymap_unref(keymap);
     xkb_context_unref(ctx);
 }
@@ -1241,7 +1468,7 @@ int main(int argc, char **argv) {
     const uint64_t ACTIVE_CAPTURE_MS = 16;
     const uint64_t SETTLING_CAPTURE_MS = 50;
     const uint64_t SLOW_CAPTURE_MS = 500;
-    const uint64_t IDLE_CAPTURE_MS = 1000;
+    const uint64_t IDLE_CAPTURE_MS = 5000;
     uint64_t last_capture = 0;
 
     while (true) {
@@ -1311,7 +1538,10 @@ int main(int argc, char **argv) {
             uint64_t since = now - last_capture;
             poll_wait = since < capture_interval ? capture_interval - since : 0;
         }
-        if (poll_wait > 1000) poll_wait = 1000;
+        /* While the input socket is connected, input wakes poll() immediately, so the
+           loop can sleep all the way to the next scheduled capture (up to 5 s idle).
+           Without the input socket, keep the 1 s cap so reconnect is retried promptly. */
+        if (b.input_fd < 0 && poll_wait > 1000) poll_wait = 1000;
         int poll_ms = (int)poll_wait;
 
         int ret = poll(pfds, nfds, poll_ms);
@@ -1369,7 +1599,8 @@ int main(int argc, char **argv) {
            settled, and immediately after input (see force_capture). A software-rendered
            compositor renders and reads back the whole output on every capture, so an
            idle desktop must not keep asking for frames: after a short settling window
-           the interval backs off to once a second, and input wakes the loop immediately. */
+           the interval backs off and then idles at once per 5 s, while input wakes the
+           loop immediately. */
         now = now_ms();
         quiet_ms = b.last_change_ms ? now - b.last_change_ms : UINT64_MAX;
         capture_interval = quiet_ms < 300 ? ACTIVE_CAPTURE_MS

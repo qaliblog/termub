@@ -1075,7 +1075,26 @@ while true; do
       start_desktop_services
     fi
   else
-    sleep 2
+    # Wait for a core process to exit, or for a 15 s health-check timer, without
+    # waking bash every 2 s. The old `sleep 2` loop spawned a process under proot 30
+    # times a minute on an idle desktop and its pipe ioctl tripped a SELinux audit
+    # log line every iteration. `wait -n` blocks in the kernel and wakes at once when
+    # Mir, the bridge, the shell or the desktop app exits. A background sleep supplies
+    # the periodic tick for the fatal-log and app-restart checks below; it is killed
+    # as soon as anything wakes the wait, and costs one short-lived process per 15 s.
+    sleep 15 &
+    _health_pid=$!
+    if [ -n "${APP_PID:-}" ] && [ -n "${CLIPBOARD_PID:-}" ]; then
+      wait -n "${MIR_PID}" "${BRIDGE_PID}" "${LOMIRI_PID}" "${APP_PID}" "${CLIPBOARD_PID}" "${_health_pid}" 2>/dev/null || true
+    elif [ -n "${APP_PID:-}" ]; then
+      wait -n "${MIR_PID}" "${BRIDGE_PID}" "${LOMIRI_PID}" "${APP_PID}" "${_health_pid}" 2>/dev/null || true
+    elif [ -n "${CLIPBOARD_PID:-}" ]; then
+      wait -n "${MIR_PID}" "${BRIDGE_PID}" "${LOMIRI_PID}" "${CLIPBOARD_PID}" "${_health_pid}" 2>/dev/null || true
+    else
+      wait -n "${MIR_PID}" "${BRIDGE_PID}" "${LOMIRI_PID}" "${_health_pid}" 2>/dev/null || true
+    fi
+    kill "${_health_pid}" 2>/dev/null || true
+    wait "${_health_pid}" 2>/dev/null || true
     FRAME_ITER=$((FRAME_ITER + 1))
   fi
 
@@ -1096,6 +1115,19 @@ while true; do
       log "Restarted the desktop application: ${DESKTOP_APP} (pid $APP_PID)"
       APP_REPORTED=0
     fi
+  fi
+
+  # Keep the shared clipboard helper alive: if it crashes, Android and desktop
+  # clipboards would silently stay separate until the whole session restarted.
+  if [ -n "${CLIPBOARD_PID:-}" ] && ! kill -0 "${CLIPBOARD_PID}" 2>/dev/null; then
+    log "WARNING: shared clipboard helper exited; restarting"
+    CLIPBOARD_PID=""
+  fi
+  if [ -z "${CLIPBOARD_PID:-}" ] && [ -x "${CLIPBOARD_BIN:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    TERMUB_CLIPBOARD_SOCKET="${CLIPBOARD_SOCKET}" \
+      "${CLIPBOARD_BIN}" >>"${XDG_RUNTIME_DIR}/clipboard.log" 2>&1 &
+    CLIPBOARD_PID=$!
+    log "Restarted shared clipboard helper (pid ${CLIPBOARD_PID})"
   fi
 
   # A shell that hit a fatal error can hang instead of exiting, which would leave

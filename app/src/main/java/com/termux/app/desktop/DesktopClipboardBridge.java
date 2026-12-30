@@ -54,6 +54,9 @@ public final class DesktopClipboardBridge {
 
     @Nullable
     private volatile Listener mListener;
+    /** Invoked on the main thread whenever a (re)connecting guest helper is accepted. */
+    @Nullable
+    private volatile Runnable mOnClientConnected;
     private volatile boolean mRunning;
     @Nullable
     private LocalServerSocket mServer;
@@ -69,6 +72,10 @@ public final class DesktopClipboardBridge {
 
     public void setListener(@Nullable Listener listener) {
         mListener = listener;
+    }
+
+    public void setOnClientConnected(@Nullable Runnable callback) {
+        mOnClientConnected = callback;
     }
 
     /** Start the abstract socket server and its background accept/read thread. */
@@ -120,6 +127,7 @@ public final class DesktopClipboardBridge {
         if (!mRunning && mServer == null) return;
         mRunning = false;
         mListener = null;
+        mOnClientConnected = null;
         if (mServer != null) {
             try {
                 mServer.close();
@@ -196,6 +204,8 @@ public final class DesktopClipboardBridge {
                         }
                     }
                 }
+                Runnable onConnected = mOnClientConnected;
+                if (onConnected != null) mMainHandler.post(onConnected);
                 readFrames(client);
             } catch (IOException e) {
                 if (mRunning) Log.w(LOG_TAG, "Clipboard accept/read failed: " + e.getMessage());

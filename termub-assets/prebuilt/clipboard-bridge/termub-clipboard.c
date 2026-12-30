@@ -32,6 +32,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -49,6 +50,7 @@
 #define CLIP_TYPE_TEXT 1u
 #define CLIP_MAX_TEXT (4u * 1024u * 1024u)
 #define DEFAULT_SOCKET "termub-desktop-clipboard"
+#define DEFAULT_CAPTURE_SOCKET "termub-clipboard-capture"
 #define READ_TIMEOUT_MS 3000u
 #define READ_MAX_BYTES (CLIP_MAX_TEXT + 1u)
 
@@ -93,6 +95,14 @@ struct clipboard {
     unsigned char *inbuf;
     size_t inlen;
     size_t incap;
+
+    /* Local capture intake from the preloaded application shim. */
+    int cap_listen;
+    int cap_client;
+    char cap_socket_name[108];
+    unsigned char *cap_inbuf;
+    size_t cap_inlen;
+    size_t cap_incap;
 
     /* Latest text waiting to go to Android (only the newest clipboard value matters). */
     unsigned char *outbuf;
@@ -655,6 +665,115 @@ static void consume_android_frames(struct clipboard *c)
     }
 }
 
+/* ------------------------------------------------------------------ capture intake */
+
+static int open_capture_listener(struct clipboard *c)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) {
+        log_msg(c, "capture socket create failed: %s", strerror(errno));
+        return -1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    size_t name_len = strlen(c->cap_socket_name);
+    if (name_len + 1 > sizeof(addr.sun_path)) {
+        log_msg(c, "capture socket name too long");
+        close(fd);
+        return -1;
+    }
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, c->cap_socket_name, name_len);
+    socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + name_len);
+    if (bind(fd, (struct sockaddr *)&addr, addr_len) != 0) {
+        log_msg(c, "capture socket bind failed: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 16) != 0) {
+        log_msg(c, "capture socket listen failed: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void close_capture_client(struct clipboard *c)
+{
+    if (c->cap_client >= 0) close(c->cap_client);
+    c->cap_client = -1;
+    c->cap_inlen = 0;
+}
+
+static void accept_capture_client(struct clipboard *c)
+{
+    if (c->cap_client >= 0) return;
+    int fd = accept4(c->cap_listen, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (fd < 0) return;
+    c->cap_client = fd;
+    c->cap_inlen = 0;
+}
+
+static void consume_capture_frames(struct clipboard *c)
+{
+    unsigned char buf[8192];
+    bool eof = false;
+    for (;;) {
+        ssize_t n = read(c->cap_client, buf, sizeof(buf));
+        if (n > 0) {
+            if (c->cap_inlen + (size_t)n > c->cap_incap) {
+                size_t cap = c->cap_incap ? c->cap_incap : 4096;
+                size_t need = c->cap_inlen + (size_t)n;
+                while (cap < need) cap *= 2;
+                unsigned char *grown = realloc(c->cap_inbuf, cap);
+                if (!grown) {
+                    close_capture_client(c);
+                    return;
+                }
+                c->cap_inbuf = grown;
+                c->cap_incap = cap;
+            }
+            memcpy(c->cap_inbuf + c->cap_inlen, buf, (size_t)n);
+            c->cap_inlen += (size_t)n;
+        } else if (n == 0) {
+            eof = true;
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else {
+            close_capture_client(c);
+            return;
+        }
+    }
+    while (c->cap_inlen >= CLIP_FRAME_HEADER) {
+        unsigned type = c->cap_inbuf[0];
+        uint32_t len = (uint32_t)c->cap_inbuf[4] | ((uint32_t)c->cap_inbuf[5] << 8) |
+                       ((uint32_t)c->cap_inbuf[6] << 16) | ((uint32_t)c->cap_inbuf[7] << 24);
+        if (len > CLIP_MAX_TEXT) {
+            log_msg(c, "invalid capture frame length %u; dropping connection", len);
+            close_capture_client(c);
+            return;
+        }
+        if (c->cap_inlen < CLIP_FRAME_HEADER + (size_t)len) break;
+        if (type == CLIP_TYPE_TEXT) {
+            char *text = malloc(len + 1);
+            if (text) {
+                if (len) memcpy(text, c->cap_inbuf + CLIP_FRAME_HEADER, len);
+                text[len] = '\0';
+                apply_desktop_text(c, text, len);
+                free(text);
+            }
+        }
+        size_t used = CLIP_FRAME_HEADER + (size_t)len;
+        memmove(c->cap_inbuf, c->cap_inbuf + used, c->cap_inlen - used);
+        c->cap_inlen -= used;
+    }
+    if (eof) close_capture_client(c);
+}
+
 /* ------------------------------------------------------------------ registry */
 
 static void registry_global(void *data, struct wl_registry *registry, uint32_t name,
@@ -718,14 +837,22 @@ int main(void)
     memset(&c, 0, sizeof(c));
     c.sock = -1;
     c.read_job.fd = -1;
+    c.cap_listen = -1;
+    c.cap_client = -1;
     const char *sock = getenv("TERMUB_CLIPBOARD_SOCKET");
     strncpy(c.socket_name, sock && *sock ? sock : DEFAULT_SOCKET, sizeof(c.socket_name) - 1);
+    const char *capsock = getenv("TERMUB_CLIPBOARD_CAPTURE_SOCKET");
+    strncpy(c.cap_socket_name, capsock && *capsock ? capsock : DEFAULT_CAPTURE_SOCKET,
+            sizeof(c.cap_socket_name) - 1);
     c.debug = getenv("TERMUB_CLIPBOARD_DEBUG") != NULL;
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
 
     if (connect_wayland(&c) != 0) return 1;
+    c.cap_listen = open_capture_listener(&c);
+    if (c.cap_listen >= 0)
+        log_msg(&c, "capture intake listening (%s)", c.cap_socket_name);
 
     uint64_t next_socket_try = 0;
     while (g_running) {
@@ -738,11 +865,11 @@ int main(void)
         while (wl_display_prepare_read(c.display) != 0) {
             wl_display_dispatch_pending(c.display);
         }
-        struct pollfd pfds[3];
+        struct pollfd pfds[5];
         int nfds = 1;
         pfds[0].fd = wl_display_get_fd(c.display);
         pfds[0].events = POLLIN;
-        int sock_idx = -1, read_idx = -1;
+        int sock_idx = -1, read_idx = -1, cap_listen_idx = -1, cap_client_idx = -1;
         if (c.sock >= 0) {
             sock_idx = nfds;
             pfds[nfds].fd = c.sock;
@@ -752,6 +879,18 @@ int main(void)
         if (c.read_job.active) {
             read_idx = nfds;
             pfds[nfds].fd = c.read_job.fd;
+            pfds[nfds].events = POLLIN;
+            nfds++;
+        }
+        if (c.cap_listen >= 0) {
+            cap_listen_idx = nfds;
+            pfds[nfds].fd = c.cap_listen;
+            pfds[nfds].events = POLLIN;
+            nfds++;
+        }
+        if (c.cap_client >= 0) {
+            cap_client_idx = nfds;
+            pfds[nfds].fd = c.cap_client;
             pfds[nfds].events = POLLIN;
             nfds++;
         }
@@ -792,6 +931,12 @@ int main(void)
             }
             if (read_idx >= 0 && (pfds[read_idx].revents & (POLLIN | POLLHUP | POLLERR)))
                 read_job_pump(&c);
+            if (cap_listen_idx >= 0 &&
+                (pfds[cap_listen_idx].revents & (POLLIN | POLLERR)))
+                accept_capture_client(&c);
+            if (cap_client_idx >= 0 &&
+                (pfds[cap_client_idx].revents & (POLLIN | POLLHUP | POLLERR)))
+                consume_capture_frames(&c);
         }
 
         if (c.read_job.active && now_ms() >= c.read_job.deadline_ms) {
@@ -813,7 +958,10 @@ int main(void)
     if (c.registry) wl_registry_destroy(c.registry);
     if (c.display) wl_display_disconnect(c.display);
     if (c.sock >= 0) close(c.sock);
+    if (c.cap_client >= 0) close(c.cap_client);
+    if (c.cap_listen >= 0) close(c.cap_listen);
     if (c.inbuf) free(c.inbuf);
+    if (c.cap_inbuf) free(c.cap_inbuf);
     if (c.outbuf) free(c.outbuf);
     if (c.last_text) free(c.last_text);
     return 0;

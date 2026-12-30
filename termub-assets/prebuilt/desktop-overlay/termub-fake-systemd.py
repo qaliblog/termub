@@ -501,6 +501,13 @@ class Manager(dbus.service.Object):
                 env[k] = v
             else:
                 env[entry] = ""
+        # Capture application selections for the Android clipboard bridge (QtMir
+        # only sends selection events to the focused client).
+        clipboard_shim = "/usr/local/lib/termub-clipboard-shim.so"
+        if os.path.exists(clipboard_shim):
+            existing_preload = env.get("LD_PRELOAD", "")
+            if clipboard_shim not in existing_preload.split(":"):
+                env["LD_PRELOAD"] = clipboard_shim + ((":" + existing_preload) if existing_preload else "")
         wl = lomiri_wayland_socket()
         env["WAYLAND_DISPLAY"] = wl
         env["QT_QPA_PLATFORM"] = "wayland"
@@ -569,23 +576,12 @@ class Manager(dbus.service.Object):
         ]
         if not units:
             return True
-        try:
-            out = subprocess.run(
-                ["ps", "-A", "-o", "pid=,ppid="],
-                capture_output=True,
-                text=True,
-                timeout=2,
-            ).stdout
-        except Exception:
-            return True
-        children = {}
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                children.setdefault(int(parts[1]), []).append(int(parts[0]))
         for unit in units:
             cg_dir = os.path.join(CGROUP_ROOT, unit.control_group.lstrip("/"))
             try:
+                # Walk the process tree through /proc/<pid>/task/<pid>/children
+                # instead of spawning ps every second: under proot each spawned
+                # process costs an exec plus SELinux audit traffic even when idle.
                 pids = set()
                 stack = [unit.main_pid]
                 while stack:
@@ -593,7 +589,12 @@ class Manager(dbus.service.Object):
                     if p in pids:
                         continue
                     pids.add(p)
-                    stack.extend(children.get(p, []))
+                    try:
+                        with open("/proc/%d/task/%d/children" % (p, p)) as f:
+                            kids = f.read().split()
+                        stack.extend(int(k) for k in kids if k.isdigit())
+                    except OSError:
+                        pass
                 if pids:
                     for fname in ("tasks", "cgroup.procs"):
                         with open(os.path.join(cg_dir, fname), "w") as f:

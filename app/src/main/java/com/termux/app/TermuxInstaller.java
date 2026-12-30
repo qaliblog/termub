@@ -971,6 +971,19 @@ public final class TermuxInstaller {
                             Logger.logWarn(LOG_TAG, "No bundled clipboard helper: " + e.getMessage());
                         }
 
+                        // Application-side clipboard capture shim (LD_PRELOAD): QtMir only
+                        // sends Wayland selection events to the focused client, so this
+                        // captures copied text at the source and forwards it to the helper.
+                        try {
+                            File clipboardShim = new File(ubuntuRoot,
+                                "usr/local/lib/termub-clipboard-shim.so");
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/local/lib/termub-clipboard-shim.so", clipboardShim);
+                            setExecutable(clipboardShim);
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled clipboard capture shim: " + e.getMessage());
+                        }
+
                         // Official Ubuntu Touch file manager packages for in-place upgrades
                         // of rootfs images provisioned before the file manager was added.
                         // The session script installs them once with dpkg when the binary

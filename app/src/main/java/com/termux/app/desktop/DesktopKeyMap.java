@@ -127,6 +127,50 @@ final class DesktopKeyMap {
         }
     }
 
+    /**
+     * Android key code for a printable BMP character typed through the IME or mini-keyboard,
+     * or -1 when the character has no key equivalent on a US layout.
+     */
+    static int keyCodeForChar(int codePoint) {
+        if (codePoint >= 'a' && codePoint <= 'z') {
+            return KeyEvent.KEYCODE_A + (codePoint - 'a');
+        }
+        if (codePoint >= 'A' && codePoint <= 'Z') {
+            return KeyEvent.KEYCODE_A + (codePoint - 'A');
+        }
+        if (codePoint >= '0' && codePoint <= '9') {
+            return KeyEvent.KEYCODE_0 + (codePoint - '0');
+        }
+        switch (codePoint) {
+            case ' ': return KeyEvent.KEYCODE_SPACE;
+            case '\n': return KeyEvent.KEYCODE_ENTER;
+            case '\t': return KeyEvent.KEYCODE_TAB;
+            case '\b': return KeyEvent.KEYCODE_DEL;
+            case '-': return KeyEvent.KEYCODE_MINUS;
+            case '=': return KeyEvent.KEYCODE_EQUALS;
+            case '[': return KeyEvent.KEYCODE_LEFT_BRACKET;
+            case ']': return KeyEvent.KEYCODE_RIGHT_BRACKET;
+            case '\\': return KeyEvent.KEYCODE_BACKSLASH;
+            case ';': return KeyEvent.KEYCODE_SEMICOLON;
+            case '\'': return KeyEvent.KEYCODE_APOSTROPHE;
+            case '/': return KeyEvent.KEYCODE_SLASH;
+            case '`': return KeyEvent.KEYCODE_GRAVE;
+            case ',': return KeyEvent.KEYCODE_COMMA;
+            case '.': return KeyEvent.KEYCODE_PERIOD;
+            case '@': return KeyEvent.KEYCODE_AT;
+            case '+': return KeyEvent.KEYCODE_PLUS;
+            case '*': return KeyEvent.KEYCODE_STAR;
+            case '#': return KeyEvent.KEYCODE_POUND;
+            default: return -1;
+        }
+    }
+
+    /** Whether a character mapped by {@link #keyCodeForChar(int)} requires Shift on a US layout. */
+    static boolean charNeedsShift(int codePoint) {
+        return (codePoint >= 'A' && codePoint <= 'Z')
+            || codePoint == '@' || codePoint == '+' || codePoint == '*' || codePoint == '#';
+    }
+
     /** Extra shift needed for Android key codes that name a shifted symbol directly. */
     static boolean needsShift(int keyCode) {
         switch (keyCode) {

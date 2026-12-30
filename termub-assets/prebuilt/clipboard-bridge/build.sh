@@ -12,4 +12,10 @@ cc -O2 -Wall -Wextra -o termub-clipboard \
     $(pkg-config --cflags --libs wayland-client)
 
 strip termub-clipboard 2>/dev/null || true
-echo "BUILD_OK $(wc -c < termub-clipboard) bytes"
+echo "BUILD_OK termub-clipboard $(wc -c < termub-clipboard) bytes"
+
+cc -O2 -Wall -Wextra -shared -fPIC -o termub-clipboard-shim.so \
+    termub-clipboard-shim.c \
+    $(pkg-config --cflags wayland-client) -ldl -lpthread
+strip termub-clipboard-shim.so 2>/dev/null || true
+echo "BUILD_OK termub-clipboard-shim.so $(wc -c < termub-clipboard-shim.so) bytes"

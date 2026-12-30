@@ -12,6 +12,7 @@ import android.text.Editable;
 import android.text.InputType;
 import android.util.AttributeSet;
 import android.util.Log;
+import android.util.SparseIntArray;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -21,6 +22,8 @@ import android.view.inputmethod.InputConnection;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+
+import com.termux.shared.termux.extrakeys.SpecialButton;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -164,6 +167,37 @@ public final class LomiriDesktopView extends View {
 
     public void setSoftKeyboardRequester(@Nullable SoftKeyboardRequester requester) {
         mSoftKeyboardRequester = requester;
+    }
+
+    /** Reads and consumes toggled mini-keyboard modifiers (CTRL/ALT/SHIFT). */
+    public interface ExtraKeyModifierReader {
+        boolean read(SpecialButton button);
+    }
+
+    @Nullable
+    private ExtraKeyModifierReader mExtraKeyModifierReader;
+
+    public void setExtraKeyModifierReader(@Nullable ExtraKeyModifierReader reader) {
+        mExtraKeyModifierReader = reader;
+    }
+
+    /** Effective modifiers used for each key currently held down (see forwardKeyToGuest). */
+    private final SparseIntArray mPendingKeyMods = new SparseIntArray();
+
+    /** Add any pending mini-keyboard modifier not already supplied by the key event itself. */
+    private int combineExtraKeyModifiers(int mods) {
+        ExtraKeyModifierReader reader = mExtraKeyModifierReader;
+        if (reader == null) return mods;
+        if ((mods & DesktopKeyMap.MOD_CTRL) == 0 && reader.read(SpecialButton.CTRL)) {
+            mods |= DesktopKeyMap.MOD_CTRL;
+        }
+        if ((mods & DesktopKeyMap.MOD_ALT) == 0 && reader.read(SpecialButton.ALT)) {
+            mods |= DesktopKeyMap.MOD_ALT;
+        }
+        if ((mods & DesktopKeyMap.MOD_SHIFT) == 0 && reader.read(SpecialButton.SHIFT)) {
+            mods |= DesktopKeyMap.MOD_SHIFT;
+        }
+        return mods;
     }
 
     /** How long the guest gets to finish a focus change before its text-input state is read. */
@@ -1305,17 +1339,34 @@ public final class LomiriDesktopView extends View {
     private void sendCommittedText(@NonNull CharSequence text) {
         LomiriDesktopDisplay display = mDisplay;
         if (display == null) return;
+        int mods = combineExtraKeyModifiers(0);
         for (int i = 0; i < text.length(); ) {
             int cp = Character.codePointAt(text, i);
             i += Character.charCount(cp);
             if (cp == '\r' || cp == '\n') {
                 if (cp == '\r' && i < text.length() && text.charAt(i) == '\n') i++;
-                display.sendKey(true, 28, 0);
-                display.sendKey(false, 28, 0);
+                display.sendKey(true, 28, mods);
+                display.sendKey(false, 28, mods);
+                mods &= DesktopKeyMap.MOD_SHIFT;
             } else if (cp == '\t') {
-                display.sendKey(true, 15, 0);
-                display.sendKey(false, 15, 0);
+                display.sendKey(true, 15, mods);
+                display.sendKey(false, 15, mods);
+                mods &= DesktopKeyMap.MOD_SHIFT;
             } else if (cp >= 32 && cp != 127) {
+                if (mods != 0) {
+                    int keyCode = DesktopKeyMap.keyCodeForChar(cp);
+                    int evdev = keyCode > 0 ? DesktopKeyMap.toEvdev(keyCode) : -1;
+                    if (evdev > 0) {
+                        boolean shift = DesktopKeyMap.charNeedsShift(cp)
+                            || DesktopKeyMap.needsShift(keyCode);
+                        int keyMods = mods | (shift ? DesktopKeyMap.MOD_SHIFT : 0);
+                        display.sendKey(true, evdev, keyMods);
+                        display.sendKey(false, evdev, keyMods);
+                        // Ctrl/Alt are one-shot; Shift applies to the rest of the word.
+                        mods &= DesktopKeyMap.MOD_SHIFT;
+                        continue;
+                    }
+                }
                 display.sendText(cp);
             }
         }
@@ -1332,8 +1383,19 @@ public final class LomiriDesktopView extends View {
         if (DesktopKeyMap.isModifierKey(keyCode)) return false;
         int evdev = DesktopKeyMap.toEvdev(keyCode);
         if (evdev > 0) {
-            int mods = DesktopKeyMap.modifiersFromMetaState(event.getMetaState());
-            if (DesktopKeyMap.needsShift(keyCode)) mods |= DesktopKeyMap.MOD_SHIFT;
+            int eventMods = DesktopKeyMap.modifiersFromMetaState(event.getMetaState());
+            if (DesktopKeyMap.needsShift(keyCode)) eventMods |= DesktopKeyMap.MOD_SHIFT;
+            int mods;
+            if (action == KeyEvent.ACTION_DOWN) {
+                mods = combineExtraKeyModifiers(eventMods);
+                // Keep the consumed mini-keyboard modifiers for the matching key-up so the
+                // guest releases the same modifier set it pressed on key-down.
+                mPendingKeyMods.put(keyCode, mods);
+            } else {
+                int pending = mPendingKeyMods.get(keyCode, -1);
+                if (pending >= 0) mPendingKeyMods.delete(keyCode);
+                mods = pending >= 0 ? pending : eventMods;
+            }
             display.sendKey(action == KeyEvent.ACTION_DOWN, evdev, mods);
             return true;
         }
