@@ -20,6 +20,7 @@ import android.util.Log;
 import android.util.SparseIntArray;
 import android.util.TypedValue;
 import android.view.KeyEvent;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -34,6 +35,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import com.termux.shared.termux.shell.command.runner.terminal.TermuxSession;
 
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 
@@ -228,6 +230,8 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
 
     private LomiriDesktopDisplay mDisplay;
     private LomiriDesktopView mDesktopSurface;
+    @Nullable
+    private GpuDesktopPresenter mGpuPresenter;
     /** Left launcher/sidebar state. Always hidden on a fresh desktop launch. */
     private boolean mSidebarVisible;
     private ImageButton mSidebarButton;
@@ -400,11 +404,9 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         setContentView(R.layout.activity_lomiri_desktop);
 
         // Report the real Android GPU renderer/EGL/Vulkan capabilities once per
-        // activity start. This runs on the Android side, where the Mali GPU is
-        // reachable through supported Android APIs. It is independent of the
-        // guest session, so a native GPU bridge can use it later.
+        // SDK/device, off the main thread so it never delays the session starting.
         try {
-            GpuProbe.probe(this);
+            GpuProbe.probeAsync(this);
         } catch (Throwable t) {
             Log.w(LOG_TAG, "Android GPU probe failed", t);
         }
@@ -453,6 +455,42 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
                 hideSoftKeyboard();
             }
         });
+        // GPU presentation: upload frames from the shared mapping into a GLES texture and
+        // draw/scale them on the device GPU. The old Bitmap/Canvas path stays as the fallback
+        // if EGL cannot be initialised on this surface.
+        TextureView glSurface = findViewById(R.id.lomiri_desktop_gl_surface);
+        if (glSurface != null) {
+            mDesktopSurface.setGpuPresentation(true);
+            mGpuPresenter = new GpuDesktopPresenter(this, glSurface, mDisplay,
+                new GpuDesktopPresenter.Listener() {
+                    @Override
+                    public void onGlReady(@NonNull String renderer) {
+                        Log.i(LOG_TAG, "Desktop presentation: OpenGL ES via " + renderer);
+                        if (mDesktopSurface != null) {
+                            mDesktopSurface.setGpuFrameState(false,
+                                mDisplay != null && mDisplay.isNewSessionPending());
+                        }
+                    }
+
+                    @Override
+                    public void onGlUnavailable(@NonNull String reason) {
+                        Log.w(LOG_TAG, "Desktop GPU presenter unavailable: " + reason
+                            + "; using the Canvas fallback");
+                        if (mDesktopSurface != null) {
+                            mDesktopSurface.setGpuPresentation(false);
+                            mDesktopSurface.setGpuFrameState(false, false);
+                        }
+                    }
+
+                    @Override
+                    public void onGlStateChanged(boolean frameShown, boolean sessionPending) {
+                        if (mDesktopSurface != null) {
+                            mDesktopSurface.setGpuFrameState(frameShown, sessionPending);
+                        }
+                    }
+                });
+            mDesktopSurface.setGpuWake(mGpuPresenter::wake);
+        }
         mDesktopSurface.requestFocus();
 
         // The guest renders at exactly the size of this view, and a rotation changes it. The
@@ -782,6 +820,7 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
                     Log.w(LOG_TAG, "Could not publish sidebar state to " + dst);
                 }
             }
+            if (mDisplay != null) mDisplay.wakeFrameCapture();
         } catch (IOException e) {
             Log.w(LOG_TAG, "Could not write sidebar state file", e);
         }
@@ -1808,6 +1847,10 @@ public final class LomiriDesktopActivity extends AppCompatActivity implements Se
         }
         // No pending geometry check or watchdog may run against a display that is being closed.
         mSurfaceHandler.removeCallbacksAndMessages(null);
+        if (mGpuPresenter != null) {
+            mGpuPresenter.release();
+            mGpuPresenter = null;
+        }
         super.onDestroy();
         if (mDisplay != null) {
             mDisplay.close();

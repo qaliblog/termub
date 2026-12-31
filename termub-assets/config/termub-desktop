@@ -23,14 +23,28 @@ BOX64="${TERMUB_PREFIX}/bin/box64"
 # Every line is stamped with the seconds elapsed since this script started, so the
 # come-up can be read as a timeline (where the seconds go between "Entering Ubuntu"
 # and the first frame) instead of guessed from unordered timestamps.
-SESSION_T0_NS="$(date +%s%N)"
+# Builtin clock (EPOCHREALTIME) instead of spawning two date processes per line:
+# the stamp is only diagnostics, and under Termux each spawn costs a fork/exec on
+# the critical path to the desktop coming up.
+SESSION_T0_US=0
+if [ -n "${EPOCHREALTIME:-}" ]; then
+  SESSION_T0_US=$(( 10#${EPOCHREALTIME/./} ))
+fi
 log() {
-  local _now _elapsed
-  _now="$(date +%s%N)"
-  case "${_now}" in ""|*[!0-9]*) _now="${SESSION_T0_NS}" ;; esac
-  _elapsed=$(( (_now - SESSION_T0_NS) / 1000000 ))
-  printf 'TermUB desktop %s (+%d.%03ds): %s\n' "$(date '+%H:%M:%S.%3N')" \
-    "$((_elapsed / 1000))" "$((_elapsed % 1000))" "$*"
+  local _us=0 _sec _ms _elapsed
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    _us=$(( 10#${EPOCHREALTIME/./} ))
+  fi
+  if [ "${SESSION_T0_US}" -gt 0 ] && [ "${_us}" -gt 0 ]; then
+    _sec=$(( _us / 1000000 ))
+    _ms=$(( (_us / 1000) % 1000 ))
+    _elapsed=$(( (_us - SESSION_T0_US) / 1000 ))
+    printf -v _hms '%(%H:%M:%S)T' "${_sec}"
+    printf 'TermUB desktop %s.%03d (+%d.%03ds): %s\n' "${_hms}" "${_ms}" \
+      "$((_elapsed / 1000))" "$((_elapsed % 1000))" "$*"
+  else
+    printf 'TermUB desktop %s (+0.000s): %s\n' "$(date '+%H:%M:%S')" "$*"
+  fi
 }
 
 # The app starts this script as a Termux terminal session, whose output only ever

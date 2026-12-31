@@ -15,10 +15,10 @@
  * and no frame encoding. Frames travel through local shared memory and input
  * through a local socket. See docs/lomiri-desktop-architecture.md.
  *
- * Shared framebuffer header (little-endian, 32 bytes), matching
+ * Shared framebuffer header (little-endian, 48 bytes), matching
  * LomiriDesktopDisplay.java:
  *   uint32 magic (0x42464454), version, width, height, stride, format,
- *          seq, flags
+ *          seq, flags, dirty_x, dirty_y, dirty_w, dirty_h
  *
  * Input record (little-endian, 24 bytes), matching LomiriDesktopDisplay.java:
  *   u8 type, u8 action, u16 reserved, i32 x, i32 y, u32 code, u32 modifiers
@@ -54,9 +54,9 @@
 #include "virtual-keyboard.h"
 
 #define FB_MAGIC 0x42464454u
-#define FB_VERSION 1u
+#define FB_VERSION 2u
 #define FB_FORMAT_ARGB8888 1u
-#define FB_HEADER_SIZE 32u
+#define FB_HEADER_SIZE 48u
 
 /* Header flags (offset 28). The Android side only presents a frame once the
    producer is ready and has written at least one, so an untouched (all zero)
@@ -83,6 +83,7 @@
 #define INPUT_TYPE_KEY 2
 #define INPUT_TYPE_TEXT 3
 #define INPUT_TYPE_SCROLL 4
+#define INPUT_TYPE_WAKE 5
 
 #define TOUCH_DOWN 0
 #define TOUCH_MOVE 1
@@ -240,6 +241,11 @@ struct bridge {
        compositor is even asked for the frame that shows it. */
     bool force_capture;
 
+    /* Input-triggered captures can arrive before the nested shell has painted the
+       reaction. Keep the capture cadence fast for a short window after input so an
+       unchanged answer does not fall straight back to the 5 s idle capture interval. */
+    uint64_t input_settle_until_ms;
+
     /* When the last *changed* frame was published, for the adaptive capture pacing. */
     uint64_t last_change_ms;
 
@@ -256,6 +262,9 @@ struct bridge {
     uint32_t width;
     uint32_t height;
     uint32_t seq;
+    /* Created once when the first frame is published, so the session script can wait
+       for it with a builtin test instead of spawning od on every poll under proot. */
+    char first_frame_marker[512];
 
     /* Input */
     int input_fd;
@@ -325,6 +334,11 @@ static int setup_framebuffer(struct bridge *b, const char *path, uint32_t width,
         return -1;
     }
     g_fb = b->fb_map;
+    b->first_frame_marker[0] = '\0';
+    if (snprintf(b->first_frame_marker, sizeof(b->first_frame_marker), "%s.first-frame", path)
+            >= (int)sizeof(b->first_frame_marker)) {
+        b->first_frame_marker[0] = '\0';
+    }
 
     b->width = width;
     b->height = height;
@@ -339,6 +353,12 @@ static int setup_framebuffer(struct bridge *b, const char *path, uint32_t width,
     fb_write_u32(20, FB_FORMAT_ARGB8888);
     fb_write_u32(24, 0);
     fb_write_u32(28, FB_FLAG_READY);
+    /* v2: bounding box of pixels changed by the latest frame. Full frame until one is
+       copied, so a consumer can always initialize its surface. */
+    fb_write_u32(32, 0);
+    fb_write_u32(36, 0);
+    fb_write_u32(40, width);
+    fb_write_u32(44, height);
     return 0;
 }
 
@@ -398,6 +418,7 @@ static void inject_key(struct bridge *b, uint32_t code, uint32_t state) {
     if (!b->keyboard) return;
     zwp_virtual_keyboard_v1_key(b->keyboard, next_event_time(b), code, state);
     b->force_capture = true;
+    b->input_settle_until_ms = now_ms() + 500;
 }
 
 static void inject_modifiers(struct bridge *b, uint32_t mods, bool down) {
@@ -484,8 +505,11 @@ static void inject_touch(struct bridge *b, int action, int32_t x, int32_t y, uin
         log_msg("input: action %d at %d,%d (button 0x%x, output %ux%u)", action, x, y, button,
                 b->width, b->height);
     }
-    /* Ask for the resulting frame right away (see struct bridge::force_capture). */
+    /* Ask for the resulting frame right away (see struct bridge::force_capture), and
+       keep asking at a fast cadence briefly: the first capture often races ahead of
+       the shell's repaint and comes back unchanged. */
     b->force_capture = true;
+    b->input_settle_until_ms = now_ms() + 500;
     /* The Android side sends the evdev button to press in the record's code field, so a
        long press can be a real right-click and a middle mouse button works natively. */
     if (button != BTN_LEFT && button != BTN_RIGHT && button != BTN_MIDDLE) button = BTN_LEFT;
@@ -555,6 +579,7 @@ static void inject_scroll(struct bridge *b, int32_t dx, int32_t dy) {
     if (dx == 0 && dy == 0) return;
     uint32_t t = next_event_time(b);
     b->force_capture = true;
+    b->input_settle_until_ms = now_ms() + 500;
     if (b->input_debug || b->logged_events < 16) {
         b->logged_events++;
         log_msg("input: scroll dx=%d dy=%d", dx, dy);
@@ -604,6 +629,14 @@ static void handle_input_record(struct bridge *b, const uint8_t *rec) {
             break;
         case INPUT_TYPE_SCROLL:
             inject_scroll(b, x, y);
+            break;
+        case INPUT_TYPE_WAKE:
+            /* The host changed something the guest renders without sending pointer or key
+               input (for example the sidebar control file). Capture now and keep the fast
+               settle cadence so the first capture may precede the shell's repaint. */
+            b->force_capture = true;
+            b->input_settle_until_ms = now_ms() + 500;
+            if (b->input_debug) log_msg("input: wake");
             break;
         default:
             break;
@@ -692,6 +725,7 @@ static bool copy_frame_to_fb(struct bridge *b) {
     uint32_t copy_h = b->buf_height < b->height ? b->buf_height : b->height;
     uint32_t dst_stride = b->width * 4;
     bool changed = false;
+    uint32_t min_x = copy_w, max_x = 0, min_y = copy_h, max_y = 0;
 
     for (uint32_t row = 0; row < copy_h; row++) {
         /* Mir always reports ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT and writes
@@ -700,7 +734,7 @@ static bool copy_frame_to_fb(struct bridge *b) {
         const uint8_t *s8 = src + (size_t)src_row * b->buf_stride;
         uint8_t *d8 = dst + (size_t)row * dst_stride;
         /* Both strides are multiples of four (width * 4), and the framebuffer's pixel area
-           starts after a 32-byte header, so these rows are 4-byte aligned. */
+           starts after a 48-byte header, so these rows are 4-byte aligned. */
         const uint32_t *s = (const uint32_t *)(const void *)s8;
         uint32_t *d = (uint32_t *)(void *)d8;
 
@@ -716,15 +750,24 @@ static bool copy_frame_to_fb(struct bridge *b) {
             if (d[col] != v) {
                 d[col] = v;
                 changed = true;
+                if (col < min_x) min_x = col;
+                if (col > max_x) max_x = col;
+                if (row < min_y) min_y = row;
+                if (row > max_y) max_y = row;
             }
         }
     }
     if (!changed) return false;
 
     b->seq++;
-    /* Publish the pixels before the sequence number: the Android side treats a
-       changed seq as "the pixels are complete" and must never read a frame that
-       was only half written. */
+    /* Publish the dirty bounding box and pixels before the sequence number: the
+       Android side treats a changed seq as "the pixels are complete" and must never
+       read a frame that was only half written. */
+    __sync_synchronize();
+    fb_write_u32(32, min_x);
+    fb_write_u32(36, min_y);
+    fb_write_u32(40, max_x - min_x + 1u);
+    fb_write_u32(44, max_y - min_y + 1u);
     __sync_synchronize();
     fb_write_u32(24, b->seq);
     fb_set_flag(FB_FLAG_STALLED, false);
@@ -856,6 +899,10 @@ static void sc_buffer(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32
             fb_write_u32(16, width * 4);
             /* Publish no frame for the new geometry until one has been copied into it. */
             fb_write_u32(24, 0);
+            fb_write_u32(32, 0);
+            fb_write_u32(36, 0);
+            fb_write_u32(40, width);
+            fb_write_u32(44, height);
         } else {
             log_msg("ignoring an output size of %ux%u: it needs %zu bytes but only %zu are "
                     "mapped", width, height, needed, b->fb_capacity);
@@ -939,6 +986,10 @@ static void sc_ready(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32_
     if (!black) b->content_published = true;
     b->frame_ready = true;
     b->frames_written++;
+    if (b->frames_written == 1 && b->first_frame_marker[0]) {
+        int mfd = open(b->first_frame_marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (mfd >= 0) close(mfd);
+    }
     if (b->frames_written == 1 || (b->frames_written % FRAME_LOG_INTERVAL) == 0) {
         /* Once the compositor has been serving the same picture for a while, re-running
            the full-frame fingerprint every FRAME_LOG_INTERVAL frames adds a full pixel
@@ -1530,6 +1581,8 @@ int main(int argc, char **argv) {
         uint64_t capture_interval = quiet_ms < 300 ? ACTIVE_CAPTURE_MS
             : (quiet_ms < 1500 ? SETTLING_CAPTURE_MS
             : (quiet_ms < 6000 ? SLOW_CAPTURE_MS : IDLE_CAPTURE_MS));
+        if (now < b.input_settle_until_ms && capture_interval > SETTLING_CAPTURE_MS)
+            capture_interval = SETTLING_CAPTURE_MS;
         uint64_t poll_wait = 1000;
         if (b.capture_pending) {
             uint64_t elapsed = b.capture_started_ms ? now - b.capture_started_ms : 0;
@@ -1606,6 +1659,8 @@ int main(int argc, char **argv) {
         capture_interval = quiet_ms < 300 ? ACTIVE_CAPTURE_MS
             : (quiet_ms < 1500 ? SETTLING_CAPTURE_MS
             : (quiet_ms < 6000 ? SLOW_CAPTURE_MS : IDLE_CAPTURE_MS));
+        if (now < b.input_settle_until_ms && capture_interval > SETTLING_CAPTURE_MS)
+            capture_interval = SETTLING_CAPTURE_MS;
         if (!b.capture_pending && (b.force_capture || now - last_capture >= capture_interval)) {
             b.force_capture = false;
             if (b.serial < UINT32_MAX) b.serial++;

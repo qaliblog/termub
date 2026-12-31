@@ -320,6 +320,13 @@ public final class LomiriDesktopView extends View {
 
     /** True once a frame has reached the screen; the notice is only for the time before that. */
     private volatile boolean mFrameShown;
+    /** True while the EGL/GLES presenter owns frame presentation behind this view. */
+    private volatile boolean mGpuPresentation;
+    /** True once the GPU presenter has put a frame on screen. */
+    private volatile boolean mGpuFrameShown;
+    /** Wakes the GPU presenter's poll loop when input is sent to the guest. */
+    @Nullable
+    private volatile Runnable mGpuWake;
     private final long mStartedAt = SystemClock.elapsedRealtime();
 
     private int mFramesPresented;
@@ -366,6 +373,41 @@ public final class LomiriDesktopView extends View {
     }
 
     /**
+     * Switch between the EGL/GLES presenter (this view becomes a transparent touch/overlay
+     * layer over the TextureView) and the original Bitmap/Canvas fallback.
+     */
+    public void setGpuPresentation(boolean active) {
+        if (mGpuPresentation == active) return;
+        mGpuPresentation = active;
+        if (active) {
+            mGpuFrameShown = false;
+            setBackgroundColor(Color.TRANSPARENT);
+        } else {
+            setBackgroundColor(Color.BLACK);
+            LomiriDesktopDisplay display = mDisplay;
+            if (display != null) display.resetPresentationCursor();
+        }
+        wakeRenderLoop();
+        invalidate();
+    }
+
+    public boolean isGpuPresentationActive() {
+        return mGpuPresentation;
+    }
+
+    public void setGpuWake(@Nullable Runnable wake) {
+        mGpuWake = wake;
+    }
+
+    /** Called by the GPU presenter when its first-frame / session-pending state changes. */
+    public void setGpuFrameState(boolean frameShown, boolean sessionPending) {
+        if (frameShown) mFrameShown = true;
+        boolean changed = mGpuFrameShown != frameShown;
+        mGpuFrameShown = frameShown;
+        if (changed || sessionPending || frameShown) invalidate();
+    }
+
+    /**
      * Wake the frame-poll loop and mark the desktop as active. Called after every input
      * record is sent: the guest answers input with fresh frames within milliseconds, so
      * the loop must switch back to fast polling immediately rather than finish an idle
@@ -377,6 +419,8 @@ public final class LomiriDesktopView extends View {
             mPollWake = true;
             mPollLock.notifyAll();
         }
+        Runnable gpuWake = mGpuWake;
+        if (gpuWake != null) gpuWake.run();
     }
 
     /** Sleep up to {@code ms}, returning early after a wake request or interrupt. */
@@ -475,12 +519,14 @@ public final class LomiriDesktopView extends View {
 
         while (mRenderThread == self) {
             LomiriDesktopDisplay display = mDisplay;
-            Bitmap frame = display != null ? display.pollFrame() : null;
+            // With the GPU presenter active it consumes the shared framebuffer; this loop
+            // only keeps the overlay up to date and must not touch pollFrame().
+            Bitmap frame = (!mGpuPresentation && display != null) ? display.pollFrame() : null;
 
             if (frame != null) {
                 mLastActivityAt = SystemClock.elapsedRealtime();
                 if (stageFrame(frame)) postInvalidateOnAnimation();
-            } else if (!mFrameShown) {
+            } else if (!mGpuPresentation && !mFrameShown) {
                 // Nothing has ever reached the screen: repaint so the notice is redrawn with the
                 // current producer state.
                 postInvalidateOnAnimation();
@@ -490,7 +536,9 @@ public final class LomiriDesktopView extends View {
             // no new frame says nothing about whether the guest is still producing them, so the
             // producer's own state (and how recently a frame arrived) picks the interval.
             long interval;
-            if (frame != null) {
+            if (mGpuPresentation) {
+                interval = IDLE_INTERVAL_MS;
+            } else if (frame != null) {
                 interval = FRAME_INTERVAL_MS;
             } else if (display != null
                     && display.getProducerState() == LomiriDesktopDisplay.STATE_STREAMING) {
@@ -529,6 +577,11 @@ public final class LomiriDesktopView extends View {
     @Override
     protected void onDraw(@NonNull Canvas canvas) {
         super.onDraw(canvas);
+
+        if (mGpuPresentation) {
+            drawGpuOverlay(canvas);
+            return;
+        }
 
         Bitmap frame;
         int frameWidth;
@@ -618,6 +671,25 @@ public final class LomiriDesktopView extends View {
         // commented out (and drawPointerHandle()/menu helpers below are left in place, unused)
         // so it can be restored for future development without redesigning the view.
         // drawPointerHandle(canvas);
+    }
+
+    /** With the GPU presenter active this view only draws the spinner/state overlay. */
+    private void drawGpuOverlay(@NonNull Canvas canvas) {
+        LomiriDesktopDisplay display = mDisplay;
+        boolean pending = display != null && display.isNewSessionPending();
+        if (!mGpuFrameShown) {
+            int state = display != null ? display.getProducerState()
+                : LomiriDesktopDisplay.STATE_STARTING;
+            if (display != null && (state == LomiriDesktopDisplay.STATE_ERROR
+                    || state == LomiriDesktopDisplay.STATE_STALLED)) {
+                drawNotice(canvas, display, state,
+                    (SystemClock.elapsedRealtime() - mStartedAt) / 1000);
+            } else {
+                drawLoadingSpinner(canvas, false);
+            }
+        } else if (pending) {
+            drawLoadingSpinner(canvas, true);
+        }
     }
 
     private static int displayState(LomiriDesktopDisplay display) {

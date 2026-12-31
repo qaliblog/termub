@@ -14,6 +14,8 @@ import android.util.Log;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Reports the real GPU stack available to the Android app.
@@ -32,22 +34,70 @@ import java.nio.charset.StandardCharsets;
 public final class GpuProbe {
     private static final String TAG = "TermUB-GpuProbe";
     private static final String REPORT_FILE = "android-gpu.txt";
+    private static final AtomicBoolean sProbeRunning = new AtomicBoolean(false);
 
     private GpuProbe() {}
+
+    /**
+     * Probe the Android GPU off the main thread, reusing the saved report when it was
+     * already produced for this SDK/device. EGL context creation is not needed on every
+     * activity start and must not delay the desktop session starting.
+     */
+    public static void probeAsync(Context context) {
+        Context app = context.getApplicationContext();
+        if (!sProbeRunning.compareAndSet(false, true)) return;
+        Thread thread = new Thread(() -> {
+            try {
+                File out = new File(app.getFilesDir(), REPORT_FILE);
+                String prefix = reportPrefix();
+                String cached = readReport(out);
+                if (cached != null && cached.startsWith(prefix)) {
+                    return;
+                }
+                String report = buildReport(app);
+                Log.i(TAG, "Android GPU report:\n" + report);
+                writeReport(out, report);
+            } catch (Throwable t) {
+                Log.w(TAG, "Could not probe the Android GPU", t);
+            } finally {
+                sProbeRunning.set(false);
+            }
+        }, "termub-gpu-probe");
+        thread.setDaemon(true);
+        thread.start();
+    }
 
     /** Probe the Android GPU and write the report to the app files dir. */
     public static String probe(Context context) {
         String report = buildReport(context);
         Log.i(TAG, "Android GPU report:\n" + report);
         try {
-            File out = new File(context.getFilesDir(), REPORT_FILE);
-            try (FileOutputStream fos = new FileOutputStream(out)) {
-                fos.write(report.getBytes(StandardCharsets.UTF_8));
-            }
+            writeReport(new File(context.getFilesDir(), REPORT_FILE), report);
         } catch (Throwable t) {
             Log.w(TAG, "Could not write " + REPORT_FILE, t);
         }
         return report;
+    }
+
+    private static String reportPrefix() {
+        return "ANDROID_SDK=" + android.os.Build.VERSION.SDK_INT + "\n"
+            + "DEVICE=" + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + "\n";
+    }
+
+    @SuppressLint("NewApi")
+    private static String readReport(File file) {
+        try {
+            if (!file.isFile()) return null;
+            return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void writeReport(File out, String report) throws Exception {
+        try (FileOutputStream fos = new FileOutputStream(out)) {
+            fos.write(report.getBytes(StandardCharsets.UTF_8));
+        }
     }
 
     public static String buildReport(Context context) {

@@ -40,6 +40,11 @@ CGROUP_ROOT = os.environ.get(
 # "1" visible). It lives directly in the shared /run/termub directory, next to
 # the framebuffer and the other host/guest control files.
 SIDEBAR_STATE = os.path.join(os.path.dirname(RUNTIME_DIR), "sidebar-visible")
+# Mirrors what the session script last applied, so the next session can skip the
+# gsettings spawn when the wanted state did not change.
+SIDEBAR_CACHE = os.path.join(
+    os.environ.get("HOME", "/root"), ".config", "termub", "sidebar-autohide"
+)
 
 _log_file = None
 
@@ -62,6 +67,15 @@ def log(msg):
 
 
 _sidebar_state = {"last_hidden": None, "settings": None, "monitor": None}
+
+
+def _write_sidebar_cache(hidden):
+    try:
+        os.makedirs(os.path.dirname(SIDEBAR_CACHE), exist_ok=True)
+        with open(SIDEBAR_CACHE, "w") as f:
+            f.write("true\n" if hidden else "false\n")
+    except OSError:
+        pass
 
 
 def _read_sidebar_visible():
@@ -99,6 +113,7 @@ def apply_sidebar_state(initial=False):
             _sidebar_state["settings"] = Gio.Settings.new("com.lomiri.Shell")
         _sidebar_state["settings"].set_boolean("autohide-launcher", hidden)
         _sidebar_state["last_hidden"] = hidden
+        _write_sidebar_cache(hidden)
         log("sidebar %s (autohide-launcher=%s)" % ("visible" if visible else "hidden", hidden))
     except Exception as exc:
         log("sidebar GSettings update failed (%s); using gsettings fallback" % exc)
@@ -109,6 +124,7 @@ def apply_sidebar_state(initial=False):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             _sidebar_state["last_hidden"] = hidden
+            _write_sidebar_cache(hidden)
         except Exception as exc2:
             log("sidebar gsettings fallback failed: %s" % exc2)
     return False

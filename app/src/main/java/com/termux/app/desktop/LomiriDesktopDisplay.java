@@ -37,10 +37,10 @@ import java.nio.channels.FileChannel;
  * are exchanged through local shared memory and input through a local socket, with no
  * network transport and no frame encoding.
  *
- * <p>Shared framebuffer file layout (little-endian, 32-byte header):
+ * <p>Shared framebuffer file layout (little-endian, 48-byte header):
  * <pre>
  *   uint32 magic    = 0x42464454 ("TDFB")
- *   uint32 version  = 1
+ *   uint32 version  = 2
  *   uint32 width    frame width  (px)
  *   uint32 height   frame height (px)
  *   uint32 stride   bytes per row
@@ -48,6 +48,10 @@ import java.nio.channels.FileChannel;
  *   uint32 seq      incremented by the guest on every completed frame
  *   uint32 flags    bit 0 = producer ready, bit 1 = producer stalled
  *                   (compositor not answering capture requests), bit 2 = producer failed
+ *   uint32 dirty_x  bounding box of pixels changed by this frame
+ *   uint32 dirty_y
+ *   uint32 dirty_w
+ *   uint32 dirty_h
  * </pre>
  * followed by {@code height * stride} pixel bytes.
  */
@@ -60,9 +64,23 @@ public final class LomiriDesktopDisplay {
     public static final String INPUT_SOCKET_NAME = "termub-desktop-input";
 
     public static final int MAGIC = 0x42464454;
-    public static final int VERSION = 1;
+    public static final int VERSION = 2;
     public static final int FORMAT_ARGB_8888 = 1;
-    public static final int HEADER_SIZE = 32;
+    public static final int HEADER_SIZE = 48;
+
+    // Header offsets (little-endian).
+    private static final int OFF_MAGIC = 0;
+    private static final int OFF_VERSION = 4;
+    private static final int OFF_WIDTH = 8;
+    private static final int OFF_HEIGHT = 12;
+    private static final int OFF_STRIDE = 16;
+    private static final int OFF_FORMAT = 20;
+    private static final int OFF_SEQ = 24;
+    private static final int OFF_FLAGS = 28;
+    private static final int OFF_DIRTY_X = 32;
+    private static final int OFF_DIRTY_Y = 36;
+    private static final int OFF_DIRTY_W = 40;
+    private static final int OFF_DIRTY_H = 44;
 
     public static final int FLAG_PRODUCER_READY = 0x1;
     /** The producer is running but the compositor is not producing frames. */
@@ -87,6 +105,8 @@ public final class LomiriDesktopDisplay {
     public static final int INPUT_TYPE_KEY = 2;
     public static final int INPUT_TYPE_TEXT = 3;
     public static final int INPUT_TYPE_SCROLL = 4;
+    /** Ask the bridge to capture a frame now without injecting any input (host-side UI changes). */
+    public static final int INPUT_TYPE_WAKE = 5;
 
     public static final int TOUCH_ACTION_DOWN = 0;
     public static final int TOUCH_ACTION_MOVE = 1;
@@ -120,6 +140,9 @@ public final class LomiriDesktopDisplay {
     private MappedByteBuffer mMap;
     private ByteBuffer mHeader;
     private ByteBuffer mPixels;
+    /** Direct view of the mapped pixels used by the GPU presenter (no Bitmap copy). */
+    @Nullable
+    private ByteBuffer mGlPixels;
 
     /**
      * Two bitmaps alternate as the published frame.
@@ -149,6 +172,21 @@ public final class LomiriDesktopDisplay {
 
     /** How many consecutive all-black frames were skipped while waiting for the new session. */
     private int mSkippedBlankFrames;
+
+    /** Reused descriptor handed to the GPU presenter; valid until its next poll. */
+    public static final class GlFrame {
+        public int width;
+        public int height;
+        public int stride;
+        public int x;
+        public int y;
+        public int w;
+        public int h;
+        public boolean fullFrame;
+        public ByteBuffer pixels;
+    }
+
+    private final GlFrame mGlFrame = new GlFrame();
 
     private LocalServerSocket mInputServer;
     private volatile LocalSocket mInputClient;
@@ -202,6 +240,7 @@ public final class LomiriDesktopDisplay {
         mHeader.order(ByteOrder.LITTLE_ENDIAN);
         mPixels = mMap.duplicate();
         mPixels.order(ByteOrder.nativeOrder());
+        mGlPixels = mMap.duplicate();
 
         // A guest session may already be running (this Activity can be recreated at
         // any time: a configuration change, or the user coming back from the
@@ -274,17 +313,21 @@ public final class LomiriDesktopDisplay {
      */
     private void publishHeader() {
         if (mHeader == null) return;
-        mHeader.putInt(0, MAGIC);
+        mHeader.putInt(OFF_MAGIC, MAGIC);
         // The header carries the geometry the guest should render at (not the mapping's
         // capacity): the desktop is rendered at the size it is shown in, and the frame is
         // then a 1:1 copy of that area rather than a card letterboxed into the window.
-        mHeader.putInt(4, VERSION);
-        mHeader.putInt(8, mGeometryWidth);
-        mHeader.putInt(12, mGeometryHeight);
-        mHeader.putInt(16, mGeometryWidth * 4);
-        mHeader.putInt(20, FORMAT_ARGB_8888);
-        mHeader.putInt(24, 0);
-        mHeader.putInt(28, 0);
+        mHeader.putInt(OFF_VERSION, VERSION);
+        mHeader.putInt(OFF_WIDTH, mGeometryWidth);
+        mHeader.putInt(OFF_HEIGHT, mGeometryHeight);
+        mHeader.putInt(OFF_STRIDE, mGeometryWidth * 4);
+        mHeader.putInt(OFF_FORMAT, FORMAT_ARGB_8888);
+        mHeader.putInt(OFF_SEQ, 0);
+        mHeader.putInt(OFF_FLAGS, 0);
+        mHeader.putInt(OFF_DIRTY_X, 0);
+        mHeader.putInt(OFF_DIRTY_Y, 0);
+        mHeader.putInt(OFF_DIRTY_W, mGeometryWidth);
+        mHeader.putInt(OFF_DIRTY_H, mGeometryHeight);
     }
 
     /**
@@ -591,6 +634,146 @@ public final class LomiriDesktopDisplay {
         return mFrameHeight > 0 ? mFrameHeight : mGeometryHeight;
     }
 
+    /**
+     * Forget which frame was last presented, so the next poll returns a full frame.
+     * Used when the consumer changes (GPU presenter start, or fallback to the Bitmap path),
+     * because a partial dirty-rect upload is only valid against the previous frame of the
+     * same consumer.
+     */
+    public synchronized void resetPresentationCursor() {
+        mLastSeq = -1;
+        mUnchangedPolls = 0;
+    }
+
+    /**
+     * Fetch the next frame for the GPU presenter without copying it into a Bitmap.
+     *
+     * <p>{@link GlFrame#pixels} is a direct view of the shared mapping positioned over the
+     * pixels to upload: the whole frame on the first frame, after a geometry change, or
+     * whenever sequence numbers were skipped (so changes from missed frames cannot be lost);
+     * otherwise just the dirty rectangle published in the v2 header. Valid until the next call.
+     */
+    @Nullable
+    public synchronized GlFrame pollFrameForGl() {
+        if (mMap == null || mHeader == null || mGlPixels == null) {
+            reject("the framebuffer is not mapped");
+            return null;
+        }
+        if (mHeader.getInt(OFF_MAGIC) != MAGIC || mHeader.getInt(OFF_VERSION) != VERSION) {
+            reject("the header is not a published framebuffer (magic 0x"
+                + Integer.toHexString(mHeader.getInt(OFF_MAGIC))
+                + ", version " + mHeader.getInt(OFF_VERSION) + ")");
+            return null;
+        }
+        int seq = mHeader.getInt(OFF_SEQ);
+        if (seq <= 0) {
+            reject("the producer has not published a frame yet (seq " + seq + ")");
+            return null;
+        }
+        if (seq == mLastSeq) {
+            mUnchangedPolls++;
+            if (mUnchangedPolls == 3000) {
+                Log.i(LOG_TAG, "No new frame to present: producer sequence number is still "
+                    + seq + " after " + mUnchangedPolls + " polls");
+            }
+            return null;
+        }
+        mUnchangedPolls = 0;
+
+        int width = mHeader.getInt(OFF_WIDTH);
+        int height = mHeader.getInt(OFF_HEIGHT);
+        int stride = mHeader.getInt(OFF_STRIDE);
+        int format = mHeader.getInt(OFF_FORMAT);
+        if (format != FORMAT_ARGB_8888 || width <= 0 || height <= 0) {
+            reject("the frame description is unusable (" + width + "x" + height
+                + " format=" + format + ")");
+            return null;
+        }
+        long frameBytes = (long) height * stride;
+        long mapCapacity = (long) HEADER_SIZE + (long) mMaxWidth * mMaxHeight * 4;
+        if (stride < (long) width * 4 || HEADER_SIZE + frameBytes > mapCapacity) {
+            reject("the frame does not fit this mapping (" + width + "x" + height
+                + " stride=" + stride + ", mapping " + mapCapacity + " bytes)");
+            return null;
+        }
+
+        boolean dimsChanged = mFrameWidth != width || mFrameHeight != height;
+        if (dimsChanged) {
+            mFrameWidth = width;
+            mFrameHeight = height;
+            mGeometryWidth = width;
+            mGeometryHeight = height;
+            Log.i(LOG_TAG, "Frame surface: " + width + "x" + height);
+        }
+
+        if (mNewSessionPending && frameLooksBlankMapped(width, height, stride)) {
+            mSkippedBlankFrames++;
+            if (mSkippedBlankFrames == 1 || mSkippedBlankFrames == 900) {
+                Log.i(LOG_TAG, "Not presenting an all-black frame from the starting guest "
+                    + "(" + mSkippedBlankFrames + " so far); the previous desktop stays on screen");
+            }
+            return null;
+        }
+        mNewSessionPending = false;
+
+        boolean full = mLastSeq < 0 || dimsChanged || seq != mLastSeq + 1;
+        int dx = 0, dy = 0, dw = width, dh = height;
+        if (!full) {
+            dx = mHeader.getInt(OFF_DIRTY_X);
+            dy = mHeader.getInt(OFF_DIRTY_Y);
+            dw = mHeader.getInt(OFF_DIRTY_W);
+            dh = mHeader.getInt(OFF_DIRTY_H);
+            if (dx < 0 || dy < 0 || dw <= 0 || dh <= 0
+                    || (long) dx + dw > width || (long) dy + dh > height) {
+                full = true;
+            }
+        }
+        if (full) {
+            dx = 0;
+            dy = 0;
+            dw = width;
+            dh = height;
+        }
+
+        int offset = HEADER_SIZE + dy * stride + dx * 4;
+        int end = offset + (dh - 1) * stride + dw * 4;
+        if (offset < HEADER_SIZE || end <= offset || end > mapCapacity
+                || end > mGlPixels.capacity()) {
+            reject("the dirty rectangle does not fit the mapping (" + dw + "x" + dh
+                + " at " + dx + "," + dy + ")");
+            return null;
+        }
+        mGlPixels.clear();
+        mGlPixels.position(offset);
+        mGlPixels.limit(end);
+
+        GlFrame frame = mGlFrame;
+        frame.width = width;
+        frame.height = height;
+        frame.stride = stride;
+        frame.x = dx;
+        frame.y = dy;
+        frame.w = dw;
+        frame.h = dh;
+        frame.fullFrame = full;
+        frame.pixels = mGlPixels;
+        mLastSeq = seq;
+        return frame;
+    }
+
+    /** Blank-frame check directly on the mapped pixels (no Bitmap allocation). */
+    private boolean frameLooksBlankMapped(int width, int height, int stride) {
+        for (int row = 0; row < 3; row++) {
+            int y = Math.min(height - 1, (int) ((row + 0.5f) * height / 3f));
+            for (int column = 0; column < 3; column++) {
+                int x = Math.min(width - 1, (int) ((column + 0.5f) * width / 3f));
+                int offset = HEADER_SIZE + y * stride + x * 4;
+                if ((mMap.getInt(offset) & 0x00FFFFFF) != 0) return false;
+            }
+        }
+        return true;
+    }
+
     @Nullable
     public synchronized Bitmap pollFrame() {
         if (mMap == null) {
@@ -848,6 +1031,11 @@ public final class LomiriDesktopDisplay {
         sendRecord(INPUT_TYPE_SCROLL, 0, dx, dy, 0, 0);
     }
 
+    /** Ask the bridge to capture promptly after a host-side change it did not receive as input. */
+    public void wakeFrameCapture() {
+        sendRecord(INPUT_TYPE_WAKE, 0, 0, 0, 0, 0);
+    }
+
     /** Read the current guest startup stage written by termub-desktop-session, or empty string. */
     public String getStartupStage() {
         File parent = mFramebufferFile.getParentFile();
@@ -940,6 +1128,7 @@ public final class LomiriDesktopDisplay {
         mSkippedBlankFrames = 0;
         mHeader = null;
         mPixels = null;
+        mGlPixels = null;
         mMap = null;
         try {
             if (mChannel != null) mChannel.close();

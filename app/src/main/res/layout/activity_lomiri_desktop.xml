@@ -80,6 +80,14 @@
             android:layout_height="0dp"
             android:layout_weight="1">
 
+            <!-- GPU presentation surface: the EGL/GLES presenter draws the guest frame here
+                 using the device GPU. It sits behind LomiriDesktopView, which forwards touch
+                 input and draws only the startup spinner/state overlay. -->
+            <TextureView
+                android:id="@+id/lomiri_desktop_gl_surface"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+
             <com.termux.app.desktop.LomiriDesktopView
                 android:id="@+id/lomiri_desktop_surface"
                 android:layout_width="match_parent"
