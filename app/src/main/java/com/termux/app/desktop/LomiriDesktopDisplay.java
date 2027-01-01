@@ -3,6 +3,7 @@ package com.termux.app.desktop;
 import android.graphics.Bitmap;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
+import android.os.SystemClock;
 import android.util.Log;
 
 import androidx.annotation.Nullable;
@@ -188,6 +189,8 @@ public final class LomiriDesktopDisplay {
 
     private final GlFrame mGlFrame = new GlFrame();
 
+    /** Elapsed-realtime origin for lightweight startup-stage milestone logs. */
+    private final long mStartupT0 = SystemClock.elapsedRealtime();
     private LocalServerSocket mInputServer;
     private volatile LocalSocket mInputClient;
     private volatile OutputStream mInputOut;
@@ -212,6 +215,11 @@ public final class LomiriDesktopDisplay {
 
     public static File runtimeDir(File appFilesDir) {
         return new File(appFilesDir, "termub-desktop");
+    }
+
+    /** Elapsed-realtime timestamp when the desktop display bridge was created. */
+    public long getStartupT0() {
+        return mStartupT0;
     }
 
     // ---------------------------------------------------------------------------------------------

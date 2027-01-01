@@ -1238,6 +1238,8 @@ task prepareTermUBDesktopAssets {
         def guestOverlayFiles = [
             'termub-mir-bridge'        : 'termub-mir-bridge',
             'termub-fake-systemd.py'   : 'usr/local/bin/termub-fake-systemd.py',
+            // Guest-side Parallel Execution Manager (same persistent PRoot).
+            'termub-tpem.py'          : 'usr/local/bin/termub-tpem.py',
             'termub-cursor-shim.so'    : 'usr/local/bin/termub-cursor-shim.so',
             'termub-udev-input-shim.so': 'usr/local/lib/termub-udev-input-shim.so',
             // Text-input focus helper at the path QtMir authorizes for input methods.

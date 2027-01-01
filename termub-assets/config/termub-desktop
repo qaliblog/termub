@@ -99,6 +99,13 @@ mkdir -p "${TERMUB_DESKTOP_DIR}" \
 
 log "Entering Ubuntu 26.04 LTS and starting the Lomiri desktop session..."
 
+# Timestamp taken immediately before proot is started: the guest session script
+# uses it to report PRoot initialization time without spawning any extra process.
+PROOT_T0_US=0
+if [ -n "${EPOCHREALTIME:-}" ]; then
+  PROOT_T0_US=$(( 10#${EPOCHREALTIME/./} ))
+fi
+
 # proot is run in the foreground rather than execed, so that its exit status can be
 # recorded: "the desktop is black" has to be distinguishable from "proot refused to
 # start" and "the guest session exited".
@@ -124,6 +131,9 @@ log "Entering Ubuntu 26.04 LTS and starting the Lomiri desktop session..."
   TERMUB_DESKTOP_WIDTH="${TERMUB_DESKTOP_WIDTH:-}" \
   TERMUB_DESKTOP_HEIGHT="${TERMUB_DESKTOP_HEIGHT:-}" \
   TERMUB_SIDEBAR_VISIBLE="${TERMUB_SIDEBAR_VISIBLE:-0}" \
+  TERMUB_LP_NUM_THREADS="${TERMUB_LP_NUM_THREADS:-}" \
+  TERMUB_TPEM="${TERMUB_TPEM:-1}" \
+  TERMUB_PROOT_T0_US="${PROOT_T0_US}" \
   /usr/local/bin/termub-desktop-session
 PROOT_STATUS=$?
 log "The guest desktop session ended (proot exit status ${PROOT_STATUS})."

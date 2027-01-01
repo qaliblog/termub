@@ -332,6 +332,8 @@ public final class LomiriDesktopView extends View {
     private int mFramesPresented;
     private int mNextFrameLog;
     private int mNoticesLogged;
+    private boolean mFirstPresentMilestoneLogged;
+    private boolean mInteractiveMilestoneLogged;
     /** When a frame or input last happened, so the poll loop can tell active from idle. */
     private long mLastActivityAt = SystemClock.elapsedRealtime();
     /** Lock/flag used to wake the poll loop early when input is sent to the guest. */
@@ -401,10 +403,21 @@ public final class LomiriDesktopView extends View {
 
     /** Called by the GPU presenter when its first-frame / session-pending state changes. */
     public void setGpuFrameState(boolean frameShown, boolean sessionPending) {
-        if (frameShown) mFrameShown = true;
+        if (frameShown) {
+            mFrameShown = true;
+            logInteractiveMilestoneIfReady();
+        }
         boolean changed = mGpuFrameShown != frameShown;
         mGpuFrameShown = frameShown;
         if (changed || sessionPending || frameShown) invalidate();
+    }
+
+    /** One-time lightweight milestone: the desktop can receive input once a frame is up. */
+    private void logInteractiveMilestoneIfReady() {
+        if (mInteractiveMilestoneLogged || mDisplay == null || !mDisplay.hasInputClient()) return;
+        mInteractiveMilestoneLogged = true;
+        long elapsed = SystemClock.elapsedRealtime() - mDisplay.getStartupT0();
+        Log.i(LOG_TAG, "Startup milestone: desktop interactive ready +" + elapsed + "ms");
     }
 
     /**
@@ -604,6 +617,14 @@ public final class LomiriDesktopView extends View {
             canvas.drawColor(Color.BLACK);
             canvas.drawBitmap(frame, null, mDrawRect, mPaint);
             mFramesPresented++;
+            if (!mFirstPresentMilestoneLogged) {
+                mFirstPresentMilestoneLogged = true;
+                long elapsed = SystemClock.elapsedRealtime()
+                    - (mDisplay != null ? mDisplay.getStartupT0() : mStartedAt);
+                Log.i(LOG_TAG, "Startup milestone: first Android-presented frame +" + elapsed
+                    + "ms (Canvas)");
+                logInteractiveMilestoneIfReady();
+            }
             if (mFramesPresented <= 3) {
                 Log.i(LOG_TAG, "Drew frame " + mFramesPresented + " at " + mDrawRect.left + ","
                     + mDrawRect.top + " " + mDrawRect.width() + "x" + mDrawRect.height()

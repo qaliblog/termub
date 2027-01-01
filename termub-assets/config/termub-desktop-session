@@ -55,6 +55,30 @@ log() {
   fi
 }
 
+# Lightweight startup-stage milestones (builtins only, no extra processes).
+# Elapsed stage times are printed once when the first guest frame is published.
+session_elapsed_ms() {
+  SESSION_ELAPSED_MS=0
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    SESSION_ELAPSED_MS=$(( (10#${EPOCHREALTIME/./} - SESSION_T0_US) / 1000 ))
+  fi
+}
+SESSION_ELAPSED_MS=0
+GUEST_START_MS=0
+GUEST_INIT_MS=0
+MIR_UP_MS=0
+LOMIRI_START_MS=0
+LOMIRI_UP_MS=0
+FIRST_FRAME_MS=0
+PROOT_INIT_MS=0
+if [ -n "${TERMUB_PROOT_T0_US:-}" ] && [ "${TERMUB_PROOT_T0_US}" -gt 0 ] 2>/dev/null &&
+   [ -n "${EPOCHREALTIME:-}" ]; then
+  PROOT_INIT_MS=$(( (10#${EPOCHREALTIME/./} - TERMUB_PROOT_T0_US) / 1000 ))
+fi
+session_elapsed_ms
+GUEST_START_MS=${SESSION_ELAPSED_MS}
+log "Stage: PRoot initialization complete (${PROOT_INIT_MS}ms); guest session started"
+
 FB_PATH="${TERMUB_DESKTOP_FB:-/run/termub/fb.buf}"
 FB_DIR="${FB_PATH%/*}"
 [ "${FB_DIR}" = "${FB_PATH}" ] && FB_DIR="."
@@ -575,7 +599,7 @@ if [ -r "${SESSION_PID_FILE}" ]; then
   esac
 fi
 if [ "${_termub_cleanup_needed}" = "1" ]; then
-  if pkill -f 'termub-mir-bridge|lomiri|mir_demo_server|termub-fake-systemd|maliit6-server|termub-input-state|termub-clipboard' 2>/dev/null; then
+  if pkill -f 'termub-mir-bridge|lomiri|mir_demo_server|termub-fake-systemd|termub-tpem|maliit6-server|termub-input-state|termub-clipboard' 2>/dev/null; then
     _wait=0
     while [ "${_wait}" -lt 20 ]; do
       _wait=$((_wait + 1))
@@ -614,6 +638,7 @@ cleanup() {
   [ -n "${LOMIRI_PID:-}" ] && kill "${LOMIRI_PID}" 2>/dev/null || true
   [ -n "${MIR_PID:-}" ] && kill "${MIR_PID}" 2>/dev/null || true
   [ -n "${FAKE_SYSTEMD_PID:-}" ] && kill "${FAKE_SYSTEMD_PID}" 2>/dev/null || true
+  [ -n "${TPEM_PID:-}" ] && kill "${TPEM_PID}" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
@@ -653,6 +678,29 @@ fi
 FAKE_SYSTEMD_BIN="/usr/local/bin/termub-fake-systemd.py"
 CGROUP_ROOT="/run/termub/cgroup"
 FAKE_SYSTEMD_PID=""
+# ---- Parallel Execution Manager (TPEM) --------------------------------------
+# One persistent primary PRoot is the whole architecture: TPEM is a guest-side
+# daemon in the *same* guest, so launched apps, the session bus and the display
+# stay in one filesystem/D-Bus view. It never starts a second PRoot. Launches
+# are deduplicated, spawned on bounded workers and reaped by one process, and
+# background preparation (metadata index, cache checks, frequency-driven
+# page-cache warming) waits until the desktop is actually interactive.
+# TERMUB_TPEM=0 disables it; fake systemd then spawns apps directly as before.
+TPEM_BIN="/usr/local/bin/termub-tpem.py"
+TPEM_PID=""
+start_tpem() {
+  [ "${TERMUB_TPEM:-1}" = "0" ] && { log "TPEM disabled by TERMUB_TPEM=0"; return 0; }
+  [ -x "${TPEM_BIN}" ] || { log "WARNING: ${TPEM_BIN} is missing; launches spawn directly"; return 0; }
+  : >"${XDG_RUNTIME_DIR}/tpem.log" 2>/dev/null || true
+  # Stdlib only (no dbus/GLib import), so this is a few milliseconds; starting
+  # it before Mir lets it be ready before the first launcher tap.
+  TERMUB_TPEM_SOCKET="${XDG_RUNTIME_DIR}/tpem.sock" \
+    python3 "${TPEM_BIN}" >>"${XDG_RUNTIME_DIR}/tpem.out" 2>&1 &
+  TPEM_PID=$!
+  export TERMUB_TPEM_SOCKET="${XDG_RUNTIME_DIR}/tpem.sock"
+  log "Started TPEM (pid ${TPEM_PID}) for launch workers and background prep"
+}
+start_tpem
 start_fake_systemd() {
   [ -x "${FAKE_SYSTEMD_BIN}" ] || { log "WARNING: ${FAKE_SYSTEMD_BIN} is missing; launcher apps cannot start"; return 0; }
   [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || { log "WARNING: no session bus; fake systemd not started"; return 0; }
@@ -735,9 +783,23 @@ else
   GPU_HW=0
   # llvmpipe is a CPU rasteriser: give it the available cores and draw on the GUI
   # thread, because a separate QtQuick render thread only adds a hand-off.
-  LP_NUM_THREADS="$(nproc 2>/dev/null || echo 2)"
-  case "${LP_NUM_THREADS}" in ''|*[!0-9]*) LP_NUM_THREADS=2 ;; esac
-  [ "${LP_NUM_THREADS}" -gt 4 ] && LP_NUM_THREADS=4
+  # Thread count is measured, not assumed to scale with cores: on the POCO X6
+  # Pro (Dimensity 8300-Ultra) the 2/4/6/8 matrix showed startup insensitive to
+  # thread count, while 2 threads cut terminal launch latency from 3.49 s (4
+  # threads) to 2.12 s (interleaved A/B: 3.57 s vs 2.05 s) at the cost of a
+  # slightly higher median frame time. 6/8 threads add threads without helping
+  # (8 threads: 56 ms median frame). Default to 2; override with
+  # TERMUB_LP_NUM_THREADS (1..16) when tuning for another device.
+  if [ -n "${TERMUB_LP_NUM_THREADS:-}" ]; then
+    LP_NUM_THREADS="${TERMUB_LP_NUM_THREADS}"
+    case "${LP_NUM_THREADS}" in ''|*[!0-9]*) LP_NUM_THREADS=2 ;; esac
+    [ "${LP_NUM_THREADS}" -lt 1 ] && LP_NUM_THREADS=1
+    [ "${LP_NUM_THREADS}" -gt 16 ] && LP_NUM_THREADS=16
+  else
+    LP_NUM_THREADS="$(nproc 2>/dev/null || echo 2)"
+    case "${LP_NUM_THREADS}" in ''|*[!0-9]*) LP_NUM_THREADS=2 ;; esac
+    [ "${LP_NUM_THREADS}" -gt 2 ] && LP_NUM_THREADS=2
+  fi
   export LP_NUM_THREADS
   export GALLIUM_DRIVER=llvmpipe
   export LIBGL_ALWAYS_SOFTWARE=1
@@ -745,6 +807,9 @@ else
   log "Hardware EGL unavailable in this guest; using llvmpipe software rendering on ${LP_NUM_THREADS} threads"
 fi
 
+session_elapsed_ms
+GUEST_INIT_MS=${SESSION_ELAPSED_MS}
+log "Stage: guest session initialized (${GUEST_INIT_MS}ms)"
 write_stage "Starting Mir compositor..."
 log "Starting Mir compositor: ${MIR_BIN} (GPU_HW=${GPU_HW})"
 
@@ -785,7 +850,9 @@ if [ -z "${OUTER_SOCKET}" ]; then
   exit 1
 fi
 OUTER_DISPLAY="${OUTER_SOCKET##*/}"
-log "Mir is up (${OUTER_SOCKET})."
+session_elapsed_ms
+MIR_UP_MS=${SESSION_ELAPSED_MS}
+log "Stage: Mir ready (${MIR_UP_MS}ms); Mir is up (${OUTER_SOCKET})."
 
 # ---- 2. Display/input bridge ------------------------------------------------
 #
@@ -947,6 +1014,9 @@ if [ -n "${LOMIRI_BIN}" ]; then
   while [ "${LOMIRI_ATTEMPT}" -lt 3 ]; do
     LOMIRI_ATTEMPT=$((LOMIRI_ATTEMPT + 1))
     write_stage "Starting Lomiri shell..."
+    session_elapsed_ms
+    LOMIRI_START_MS=${SESSION_ELAPSED_MS}
+    log "Stage: starting Lomiri shell (${LOMIRI_START_MS}ms)"
     log "Starting Lomiri shell: ${LOMIRI_BIN} (nested on ${OUTER_DISPLAY}, attempt ${LOMIRI_ATTEMPT})"
     start_lomiri_shell
     [ -n "${LOMIRI_SOCKET}" ] && break
@@ -961,7 +1031,9 @@ if [ -n "${LOMIRI_BIN}" ]; then
     # Tell the fake systemd manager which socket belongs to Lomiri's own Mir
     # server so launcher apps attach to the shell, not to the outer compositor.
     printf '%s\n' "${WAYLAND_DISPLAY}" >"${XDG_RUNTIME_DIR}/termub-lomiri-wayland" 2>/dev/null || true
-    log "Lomiri is up (${LOMIRI_SOCKET})."
+    session_elapsed_ms
+    LOMIRI_UP_MS=${SESSION_ELAPSED_MS}
+    log "Stage: Lomiri initialized (${LOMIRI_UP_MS}ms); Lomiri is up (${LOMIRI_SOCKET})."
   else
     log "WARNING: the Lomiri shell did not come up after ${LOMIRI_ATTEMPT} attempts; only the compositor's background is on screen."
   fi
@@ -1173,6 +1245,9 @@ while true; do
     if [ "${_have_frame}" = "1" ]; then
       FRAME_REPORTED=1
       write_stage "Ready"
+      session_elapsed_ms
+      FIRST_FRAME_MS=${SESSION_ELAPSED_MS}
+      log "Startup timeline (guest): proot_init=${PROOT_INIT_MS}ms session_init=$((GUEST_INIT_MS - GUEST_START_MS))ms mir=$((MIR_UP_MS - GUEST_INIT_MS))ms lomiri_init=$((LOMIRI_UP_MS - LOMIRI_START_MS))ms lomiri_first_frame=$((FIRST_FRAME_MS - LOMIRI_START_MS))ms first_guest_frame=${FIRST_FRAME_MS}ms"
       log "Desktop frames are flowing; the Android view is receiving them."
       start_desktop_services
     fi

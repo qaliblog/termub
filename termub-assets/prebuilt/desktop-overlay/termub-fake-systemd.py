@@ -10,10 +10,12 @@
 # creates (with Unit and Service properties), cgroup PID files under
 # LOMIRI_APP_LAUNCH_SYSTEMD_CGROUP_ROOT and lifecycle signals.
 
+import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -33,6 +35,13 @@ PROPS_IFACE = dbus.PROPERTIES_IFACE
 RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", "/run/termub/runtime")
 LOG_PATH = os.path.join(RUNTIME_DIR, "fake-systemd.log")
 WAYLAND_HINT = os.path.join(RUNTIME_DIR, "termub-lomiri-wayland")
+# TermUB Parallel Execution Manager (guest daemon in the same PRoot). App
+# launches are delegated to it when its socket is available; when TPEM is not
+# running (or disabled) the code below falls back to spawning directly, so the
+# desktop keeps working exactly as before.
+TPEM_SOCKET = os.environ.get("TERMUB_TPEM_SOCKET", os.path.join(RUNTIME_DIR, "tpem.sock"))
+TPEM_ENABLED = os.environ.get("TERMUB_TPEM", "1") not in ("0", "false", "no", "off")
+TPEM_EXIT_PREFIX = "tpem-exit-"
 CGROUP_ROOT = os.environ.get(
     "LOMIRI_APP_LAUNCH_SYSTEMD_CGROUP_ROOT", "/run/termub/cgroup"
 )
@@ -64,6 +73,88 @@ def log(msg):
         _log_file.flush()
     except Exception:
         pass
+
+
+def tpem_request(req, timeout=1.5):
+    """Send one newline-delimited JSON request to TPEM; None when unavailable."""
+    if not TPEM_ENABLED:
+        return None
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(TPEM_SOCKET)
+        sock.sendall((json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8"))
+        buf = b""
+        while b"\n" not in buf:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        if b"\n" in buf:
+            return json.loads(buf.split(b"\n", 1)[0].decode("utf-8", "replace"))
+    except Exception:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+    return None
+
+
+class TpemProcess(object):
+    """Popen-compatible view of a process started by TPEM.
+
+    TPEM is the parent and the only reaper of spawned apps, so poll() observes
+    the exit marker TPEM writes instead of waitpid() (which would raise
+    ECHILD here). It keeps the same .pid/.poll()/.terminate()/.kill() surface
+    the unit lifecycle code already uses.
+    """
+
+    def __init__(self, pid, exit_marker=""):
+        self.pid = int(pid)
+        self.returncode = None
+        self._exit_marker = exit_marker or os.path.join(
+            RUNTIME_DIR, TPEM_EXIT_PREFIX + str(pid)
+        )
+        self._missing_polls = 0
+
+    def poll(self):
+        if self.returncode is not None:
+            return self.returncode
+        try:
+            with open(self._exit_marker) as f:
+                raw = f.read().strip()
+            if raw:
+                self.returncode = int(raw)
+                return self.returncode
+        except (OSError, ValueError):
+            pass
+        if not os.path.exists("/proc/%d" % self.pid):
+            # TPEM writes the marker right after reaping; allow one poll cycle
+            # for that race, then report a generic success instead of leaving
+            # the unit stuck in "active" forever.
+            self._missing_polls += 1
+            if self._missing_polls >= 2:
+                self.returncode = 0
+                return 0
+        else:
+            self._missing_polls = 0
+        return None
+
+    def terminate(self):
+        try:
+            os.kill(self.pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    def kill(self):
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 _sidebar_state = {"last_hidden": None, "settings": None, "monitor": None}
@@ -546,6 +637,46 @@ class Manager(dbus.service.Object):
                 return True
         return False
 
+    def _tpem_spawn(self, unit, argv, env, cwd, logpath):
+        """Ask TPEM (same persistent PRoot) to start the unit.
+
+        Returns a TpemProcess, or None when TPEM is disabled/absent so the
+        caller can fall back to spawning directly. TPEM deduplicates relaunches
+        of an app that is still alive and bounds concurrent spawns, so the
+        desktop never pays for a second copy of a running application.
+        """
+        if not TPEM_ENABLED:
+            return None
+        app_id = env.get("APP_ID", "") or re.sub(r"@.*$", "", unit.name)
+        req = {
+            "op": "launch",
+            "unit": unit.name,
+            "app_id": app_id,
+            "argv": argv,
+            "cwd": cwd or "",
+            "log": logpath,
+            "priority": "interactive",
+            "env": ["%s=%s" % (k, v) for k, v in env.items()],
+        }
+        for _attempt in range(40):
+            resp = tpem_request(req, timeout=3.0)
+            if resp is None:
+                return None
+            if resp.get("ok") and resp.get("pid"):
+                if resp.get("state") == "dedup":
+                    log("  TPEM: %s is already running (pid %s)" % (unit.name, resp["pid"]))
+                else:
+                    log("  TPEM: spawned %s pid=%s spawn_ms=%s queue_ms=%s" % (
+                        unit.name, resp.get("pid"), resp.get("spawn_ms"), resp.get("queue_ms")))
+                return TpemProcess(int(resp["pid"]), str(resp.get("exit_marker", "")))
+            if resp.get("ok") and resp.get("state") == "queued":
+                # Another instance of this app is being spawned right now.
+                time.sleep(0.05)
+                continue
+            log("  TPEM could not start %s: %r" % (unit.name, resp.get("error", resp)))
+            return None
+        return None
+
     def _start_unit(self, unit, jid, jpath):
         if unit.removed:
             self._finish_job(jid, jpath, unit.name, "failed")
@@ -612,30 +743,36 @@ class Manager(dbus.service.Object):
         if cwd and not os.path.isdir(cwd):
             log("  working directory %s missing, using /" % cwd)
             cwd = "/"
-        try:
-            logf = open(logpath, "ab", buffering=0)
-            proc = subprocess.Popen(
-                argv,
-                env=env,
-                cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=logf,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                close_fds=True,
-            )
-            logf.close()
-        except Exception as exc:
-            log("ERROR spawning %r: %s" % (argv, exc))
-            unit.active_state = "failed"
-            unit.sub_state = "failed"
-            unit.result = "exec-failed"
-            unit.emit_props_changed(
-                SERVICE_IFACE, {"Result": dbus.String("exec-failed")}
-            )
-            self.UnitNew(dbus.String(unit.name), dbus.ObjectPath(unit.path))
-            self._finish_job(jid, jpath, unit.name, "failed")
-            return False
+        proc = self._tpem_spawn(unit, argv, env, cwd, logpath)
+        if proc is None:
+            # TPEM unavailable/disabled: preserve the original direct spawn
+            # path so launcher apps still start in the same persistent PRoot.
+            try:
+                logf = open(logpath, "ab", buffering=0)
+                proc = subprocess.Popen(
+                    argv,
+                    env=env,
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=logf,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+                logf.close()
+            except Exception as exc:
+                log("ERROR spawning %r: %s" % (argv, exc))
+                unit.active_state = "failed"
+                unit.sub_state = "failed"
+                unit.result = "exec-failed"
+                unit.emit_props_changed(
+                    SERVICE_IFACE, {"Result": dbus.String("exec-failed")}
+                )
+                self.UnitNew(dbus.String(unit.name), dbus.ObjectPath(unit.path))
+                self._finish_job(jid, jpath, unit.name, "failed")
+                return False
+        else:
+            log("spawned %s via TPEM pid=%d log=%s" % (unit.name, proc.pid, logpath))
 
         unit.proc = proc
         unit.main_pid = proc.pid
@@ -643,7 +780,6 @@ class Manager(dbus.service.Object):
         unit.sub_state = "running"
         unit.result = "success"
         self._write_cgroup_pid(unit, proc.pid)
-        log("spawned %s pid=%d log=%s" % (unit.name, proc.pid, logpath))
         self.UnitNew(dbus.String(unit.name), dbus.ObjectPath(unit.path))
         self._finish_job(jid, jpath, unit.name)
         GLib.timeout_add(200, self._poll_unit, unit)

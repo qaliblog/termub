@@ -928,6 +928,18 @@ public final class TermuxInstaller {
                                 + e.getMessage());
                         }
 
+                        // Guest-side Parallel Execution Manager (launch workers, background
+                        // preparation, monitor) inside the same persistent PRoot.
+                        try {
+                            File tpem = new File(guestBinDir, "termub-tpem.py");
+                            extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR
+                                + "/guest/usr/local/bin/termub-tpem.py", tpem);
+                            setExecutable(tpem);
+                        } catch (Exception e) {
+                            Logger.logWarn(LOG_TAG, "No bundled TPEM daemon (launches spawn directly): "
+                                + e.getMessage());
+                        }
+
                         try {
                             File cursorShim = new File(guestBinDir, "termub-cursor-shim.so");
                             extractAsset(context, TERMUB_DESKTOP_ASSETS_DIR

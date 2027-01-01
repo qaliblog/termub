@@ -56,6 +56,7 @@ public final class GpuDesktopPresenter implements TextureView.SurfaceTextureList
     private final TextureView mTextureView;
     private final LomiriDesktopDisplay mDisplay;
     private final Listener mListener;
+    private final long mStartupT0;
     private final Handler mMainHandler = new Handler(Looper.getMainLooper());
 
     private final Object mLock = new Object();
@@ -71,6 +72,7 @@ public final class GpuDesktopPresenter implements TextureView.SurfaceTextureList
         mTextureView = textureView;
         mDisplay = display;
         mListener = listener;
+        mStartupT0 = display.getStartupT0();
         mTextureView.setOpaque(true);
         mTextureView.setSurfaceTextureListener(this);
     }
@@ -310,6 +312,10 @@ public final class GpuDesktopPresenter implements TextureView.SurfaceTextureList
                             drawFrame(program, texture, vertexBuffer, surfaceWidth[0],
                                 surfaceHeight[0]);
                             EGL14.eglSwapBuffers(display, eglSurface);
+                            if (frames == 1) {
+                                Log.i(TAG, "Startup milestone: first Android-presented frame +"
+                                    + (SystemClock.elapsedRealtime() - mStartupT0) + "ms (GPU)");
+                            }
                         }
                     }
                 }
